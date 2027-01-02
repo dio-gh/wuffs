@@ -1,0 +1,391 @@
+// Copyright 2027 The Wuffs Authors.
+//
+// Licensed under the Apache License, Version 2.0 <LICENSE-APACHE or
+// https://www.apache.org/licenses/LICENSE-2.0> or the MIT license
+// <LICENSE-MIT or https://opensource.org/licenses/MIT>, at your
+// option. This file may not be copied, modified, or distributed
+// except according to those terms.
+//
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+
+// A small player can show one frame at a time without this package. This
+// example groups up to four views into one presentation. A view can use a
+// rectangle of a frame that another view also uses. Different views can also
+// come from different decoders. Nothing here renders the pictures.
+//
+// One thread calls the policy. Before decoding again, tell each decoder which
+// cells are still in use, with held_cells and base.QUIRK_HELD_FRAMES. Use a
+// copy if the decoder cannot keep a frame. The caller owns all the memory.
+// expect, accept and restart return 1 on success and 0 on failure.
+
+pub const VIEW_UNSPECIFIED : base.u32 = 0
+pub const VIEW_CENTER      : base.u32 = 1
+pub const VIEW_LEFT        : base.u32 = 2
+pub const VIEW_RIGHT       : base.u32 = 3
+pub const VIEW_NAMED       : base.u32 = 4
+
+pub const ORIGIN_NONE      : base.u32 = 0
+pub const ORIGIN_CONTAINER : base.u32 = 1
+pub const ORIGIN_VIDEO     : base.u32 = 2
+pub const ORIGIN_USER      : base.u32 = 3
+
+pub const CONTENT_COLOR        : base.u32 = 0
+pub const CONTENT_ALPHA        : base.u32 = 1
+pub const CONTENT_DEPTH        : base.u32 = 2
+pub const CONTENT_SEGMENTATION : base.u32 = 3
+pub const CONTENT_GAIN_MAP     : base.u32 = 4
+
+pri struct part(
+        // A non-zero source means that we know which frame to expect.
+        source      : base.u64,
+        tag         : base.u64,
+        frame_index : base.u32,
+        layer       : base.u32,
+        role        : base.u32,
+        origin      : base.u32,
+        view_id     : base.u32,
+        content     : base.u32,
+        x0          : base.u32,
+        y0          : base.u32,
+        x1          : base.u32,
+        y1          : base.u32,
+
+        // A non-zero allocation means that we have the frame.
+        allocation : base.u64,
+        picture    : base.u64,
+        frame      : base.video_frame,
+)
+
+pri struct group(
+        epoch        : base.u64,
+        request      : base.u64,
+        presentation : base.u64,
+        time         : base.u64,
+        duration     : base.u64,
+        projection   : base.u64,
+        count        : base.u32[..= 4],
+)
+
+pub struct policy?(
+        current_epoch : base.u64,
+        serial        : base.u64,
+        building      : base.u32[..= 3],
+
+        // Four groups of four views. Failed lookups read one extra zero entry.
+        groups : array[5] group,
+        parts  : array[17] part,
+        util   : base.utility,
+)
+
+pub func policy.epoch() base.u64 {
+    return this.current_epoch
+}
+
+// Begin one group with a single time and duration in flicks. A duration of
+// zero means unknown. Two groups can have the same time. Projection names
+// immutable metadata from the container, or zero when absent.
+//
+// Return zero on failure. Only one group can be under construction. When all
+// four slots are in use, wait for a release. Do not wrap the serial number.
+pub func policy.begin!(epoch: base.u64, count: base.u32, time: base.u64, duration: base.u64,
+        projection: base.u64) base.u64 {
+    var i : base.u32
+
+    while (i < 4) and (this.groups[i].presentation <> 0) {
+        i += 1
+    }
+    if (i >= 4) or (args.epoch <> this.current_epoch) or (args.count == 0) or (args.count > 4) or
+            (this.serial >= 0xFFFF_FFFF_FFFF_FFFE) or (this.groups[this.building].request <> 0) {
+        return 0
+    }
+    this.serial += 1
+    this.building = i
+    this.groups[i].epoch = args.epoch
+    this.groups[i].request = this.serial
+    this.groups[i].count = args.count
+    this.groups[i].time = args.time
+    this.groups[i].duration = args.duration
+    this.groups[i].projection = args.projection
+    return this.serial
+}
+
+// Describe one required view before accepting its frame. Source identifies a
+// stream. Layer distinguishes simultaneous outputs within that stream. Neither
+// number implies a role. Origin identifies who assigned the role. Entry zero
+// is the default color view. Rectangle ends are exclusive, in pixels of the
+// visible image, before any projection.
+pub func policy.expect!(request: base.u64, index: base.u32, source: base.u64,
+        tag: base.u64, frame_index: base.u32, layer: base.u32,
+        role: base.u32, origin: base.u32, view_id: base.u32,
+        content: base.u32, x0: base.u32, y0: base.u32, x1: base.u32, y1: base.u32) base.u32[..= 1] {
+    var i : base.u32
+
+    if (args.request == 0) or (args.request <> this.groups[this.building].request) or
+            (args.index >= this.groups[this.building].count) or (args.index >= 4) or
+            (args.source == 0) or (args.role > VIEW_NAMED) or
+            (args.origin > ORIGIN_USER) or ((args.role <> VIEW_UNSPECIFIED) and (args.origin == ORIGIN_NONE)) or
+            ((args.role <> VIEW_NAMED) and (args.view_id <> 0)) or
+            (args.content > CONTENT_GAIN_MAP) or ((args.index == 0) and (args.content <> CONTENT_COLOR)) or
+            (args.x0 >= args.x1) or (args.y0 >= args.y1) {
+        return 0
+    }
+    i = (4 * this.building) + args.index
+    if this.parts[i].source <> 0 {
+        return 0
+    }
+    this.parts[i].source = args.source
+    this.parts[i].tag = args.tag
+    this.parts[i].frame_index = args.frame_index
+    this.parts[i].layer = args.layer
+    this.parts[i].role = args.role
+    this.parts[i].origin = args.origin
+    this.parts[i].view_id = args.view_id
+    this.parts[i].content = args.content
+    this.parts[i].x0 = args.x0
+    this.parts[i].y0 = args.y0
+    this.parts[i].x1 = args.x1
+    this.parts[i].y1 = args.y1
+    return 1
+}
+
+// The caller assigns a distinct allocation number to each work buffer and a
+// distinct picture number to each version of a cell's contents. A repeated
+// display can have a new packet tag while keeping the same picture number.
+pub func policy.accept!(request: base.u64, index: base.u32, source: base.u64,
+        allocation: base.u64, picture: base.u64, frame: base.video_frame) base.u32[..= 1] {
+    var i : base.u32[..= 15]
+    var j : base.u32
+
+    if (args.request == 0) or (args.request <> this.groups[this.building].request) or
+            (args.index >= this.groups[this.building].count) or (args.index >= 4) or
+            (args.source == 0) or (args.allocation == 0) or (args.picture == 0) {
+        return 0
+    }
+    i = (4 * this.building) + args.index
+    if (this.parts[i].allocation <> 0) or (this.parts[i].source <> args.source) or
+            (this.parts[i].tag <> args.frame.tag()) or (this.parts[i].frame_index <> args.frame.frame_index()) or
+            (this.parts[i].layer <> args.frame.layer()) or
+            (this.parts[i].x1 > args.frame.width()) or (this.parts[i].y1 > args.frame.height()) {
+        return 0
+    }
+    while j < 16 {
+        if (this.parts[j].allocation == args.allocation) and (this.parts[j].frame.cell() == args.frame.cell()) {
+            if (this.groups[j >> 2].epoch <> this.current_epoch) or
+                    (this.parts[j].source <> args.source) or (this.parts[j].picture <> args.picture) or
+                    (this.parts[j].frame.pixel_subsampling() <> args.frame.pixel_subsampling()) or
+                    (this.parts[j].frame.width() <> args.frame.width()) or
+                    (this.parts[j].frame.height() <> args.frame.height()) {
+                return 0
+            }
+        }
+        j += 1
+    }
+    this.parts[i].allocation = args.allocation
+    this.parts[i].picture = args.picture
+    this.parts[i].frame = args.frame
+    return 1
+}
+
+// A depth or alpha image has to name exactly one color view in this group.
+// Two auxiliary images of the same kind for that view are ambiguous.
+pri func policy.has_partner(index: base.u32[..= 15]) base.bool {
+    var i     : base.u32[..= 15]
+    var j     : base.u32
+    var found : base.bool
+
+    while (j < 4) and (j < this.groups[this.building].count) {
+        i = (4 * this.building) + j
+        if (this.parts[i].role == this.parts[args.index].role) and
+                (this.parts[i].view_id == this.parts[args.index].view_id) {
+            if this.parts[i].content == CONTENT_COLOR {
+                if found {
+                    return false
+                }
+                found = true
+            } else if (i <> args.index) and (this.parts[i].content == this.parts[args.index].content) {
+                return false
+            }
+        }
+        j += 1
+    }
+    return found
+}
+
+// Return a unique release number for this presentation. Zero means that the
+// request is unknown, incomplete or ambiguous. Nothing is published on failure.
+pub func policy.present!(request: base.u64) base.u64 {
+    var i : base.u32
+
+    if (args.request == 0) or (args.request <> this.groups[this.building].request) {
+        return 0
+    }
+    while (i < 4) and (i < this.groups[this.building].count) {
+        if this.parts[(4 * this.building) + i].allocation == 0 {
+            return 0
+        }
+        if (this.parts[(4 * this.building) + i].content <> CONTENT_COLOR) and
+                (not this.has_partner(index: (4 * this.building) + i)) {
+            return 0
+        }
+        i += 1
+    }
+    if this.serial == 0xFFFF_FFFF_FFFF_FFFF {
+        return 0
+    }
+    this.serial += 1
+    this.groups[this.building].request = 0
+    this.groups[this.building].presentation = this.serial
+    return this.serial
+}
+
+pri func policy.clear!(slot: base.u32[..= 3]) {
+    var i : base.u32
+
+    while i < 4 {
+        this.parts[(4 * args.slot) + i].allocation = 0
+        this.parts[(4 * args.slot) + i].source = 0
+        i += 1
+    }
+    this.groups[args.slot].request = 0
+    this.groups[args.slot].presentation = 0
+}
+
+pub func policy.cancel!(request: base.u64) {
+    if (args.request <> 0) and (args.request == this.groups[this.building].request) {
+        this.clear!(slot: this.building)
+    }
+}
+
+// At a seek or a new configuration, forget the unfinished group. Everything
+// already on the screen keeps its original metadata and its release number.
+pub func policy.restart!() base.u32[..= 1] {
+    if this.current_epoch == 0xFFFF_FFFF_FFFF_FFFF {
+        return 0
+    }
+    this.current_epoch += 1
+    this.cancel!(request: this.groups[this.building].request)
+    return 1
+}
+
+// Includes frames in the unfinished group. Each live use contributes its bit,
+// so one late or duplicate release cannot free another reader's cell.
+pub func policy.held_cells(allocation: base.u64) base.u64 {
+    var i    : base.u32
+    var mask : base.u64
+
+    while i < 16 {
+        if (args.allocation <> 0) and (args.allocation == this.parts[i].allocation) {
+            mask |= (1 as base.u64) << this.parts[i].frame.cell()
+        }
+        i += 1
+    }
+    return mask
+}
+
+pub func policy.is_empty() base.u32[..= 1] {
+    var i : base.u32
+
+    while i < 4 {
+        if (this.groups[i].request <> 0) or (this.groups[i].presentation <> 0) {
+            return 0
+        }
+        i += 1
+    }
+    return 1
+}
+
+pri func policy.slot(presentation: base.u64) base.u32[..= 4] {
+    var i : base.u32
+
+    while i < 4 {
+        if (args.presentation <> 0) and (args.presentation == this.groups[i].presentation) {
+            return i
+        }
+        i += 1
+    }
+    return 4
+}
+
+pub func policy.release!(presentation: base.u64) {
+    var i : base.u32[..= 4]
+
+    i = this.slot(presentation: args.presentation)
+    if i < 4 {
+        this.clear!(slot: i)
+    }
+}
+
+// Read the immutable description while holding the presentation. Unknown or
+// released presentations have zero views. Invalid indices have no source.
+pub func policy.count(presentation: base.u64) base.u32 {
+    return this.groups[this.slot(presentation: args.presentation)].count
+}
+
+pub func policy.time(presentation: base.u64) base.u64 {
+    return this.groups[this.slot(presentation: args.presentation)].time
+}
+
+pub func policy.duration(presentation: base.u64) base.u64 {
+    return this.groups[this.slot(presentation: args.presentation)].duration
+}
+
+pub func policy.projection(presentation: base.u64) base.u64 {
+    return this.groups[this.slot(presentation: args.presentation)].projection
+}
+
+pub func policy.presentation_epoch(presentation: base.u64) base.u64 {
+    return this.groups[this.slot(presentation: args.presentation)].epoch
+}
+
+pri func policy.position(presentation: base.u64, index: base.u32) base.u32[..= 16] {
+    var i : base.u32[..= 4]
+
+    i = this.slot(presentation: args.presentation)
+    if (i < 4) and (args.index < 4) and (args.index < this.groups[i].count) {
+        return (4 * i) + args.index
+    }
+    return 16
+}
+
+pub func policy.bounds(presentation: base.u64, index: base.u32) base.rect_ie_u32 {
+    var i : base.u32[..= 16]
+
+    i = this.position(presentation: args.presentation, index: args.index)
+    return this.util.make_rect_ie_u32(
+            min_incl_x: this.parts[i].x0,
+            min_incl_y: this.parts[i].y0,
+            max_excl_x: this.parts[i].x1,
+            max_excl_y: this.parts[i].y1)
+}
+
+pub func policy.source(presentation: base.u64, index: base.u32) base.u64 {
+    return this.parts[this.position(presentation: args.presentation, index: args.index)].source
+}
+
+pub func policy.allocation(presentation: base.u64, index: base.u32) base.u64 {
+    return this.parts[this.position(presentation: args.presentation, index: args.index)].allocation
+}
+
+pub func policy.picture(presentation: base.u64, index: base.u32) base.u64 {
+    return this.parts[this.position(presentation: args.presentation, index: args.index)].picture
+}
+
+pub func policy.role(presentation: base.u64, index: base.u32) base.u32 {
+    return this.parts[this.position(presentation: args.presentation, index: args.index)].role
+}
+
+pub func policy.origin(presentation: base.u64, index: base.u32) base.u32 {
+    return this.parts[this.position(presentation: args.presentation, index: args.index)].origin
+}
+
+pub func policy.view_id(presentation: base.u64, index: base.u32) base.u32 {
+    return this.parts[this.position(presentation: args.presentation, index: args.index)].view_id
+}
+
+pub func policy.content(presentation: base.u64, index: base.u32) base.u32 {
+    return this.parts[this.position(presentation: args.presentation, index: args.index)].content
+}
+
+pub func policy.frame(presentation: base.u64, index: base.u32) base.video_frame {
+    return this.parts[this.position(presentation: args.presentation, index: args.index)].frame
+}

@@ -76,6 +76,9 @@ var (
 
 	typeExprDecodeFrameOptions = a.NewTypeExpr(0, t.IDBase, t.IDDecodeFrameOptions, nil, nil, nil)
 
+	typeExprAudioFrame = a.NewTypeExpr(0, t.IDBase, t.IDAudioFrame, nil, nil, nil)
+	typeExprVideoFrame = a.NewTypeExpr(0, t.IDBase, t.IDVideoFrame, nil, nil, nil)
+
 	typeExprARMCRC32Utility = a.NewTypeExpr(0, t.IDBase, t.IDARMCRC32Utility, nil, nil, nil)
 	typeExprARMCRC32U32     = a.NewTypeExpr(0, t.IDBase, t.IDARMCRC32U32, nil, nil, nil)
 
@@ -148,6 +151,9 @@ var builtInTypeMap = typeMap{
 	t.IDPixelSwizzler: typeExprPixelSwizzler,
 
 	t.IDDecodeFrameOptions: typeExprDecodeFrameOptions,
+
+	t.IDAudioFrame: typeExprAudioFrame,
+	t.IDVideoFrame: typeExprVideoFrame,
 
 	t.IDARMCRC32Utility: typeExprARMCRC32Utility,
 	t.IDARMCRC32U32:     typeExprARMCRC32U32,

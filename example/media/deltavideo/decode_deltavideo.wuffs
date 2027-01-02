@@ -1,0 +1,436 @@
+// Copyright 2026 The Wuffs Authors.
+//
+// Licensed under the Apache License, Version 2.0 <LICENSE-APACHE or
+// https://www.apache.org/licenses/LICENSE-2.0> or the MIT license
+// <LICENSE-MIT or https://opensource.org/licenses/MIT>, at your
+// option. This file may not be copied, modified, or distributed
+// except according to those terms.
+//
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+
+// This package decodes a made-up video format. It shows what a predictive
+// decoder with delayed output looks like as a base.video_decoder. It is an
+// example. It is not meant for real use.
+//
+// A picture has one plane of 8-bit samples. A packet is a list of units. Each
+// unit is one picture, coded in a few bytes:
+//
+//  - 'I', width, height, value. Every sample is the value.
+//  - 'P', delta. Every sample is the one from the newest anchor plus the delta.
+//  - 'B', delta. Every sample is the average of those from the two newest
+//    anchors plus the delta.
+//  - 'S'. The newest anchor is shown once more.
+//
+// 'I' and 'P' pictures are anchors, which means that later pictures can refer to
+// them. A 'B' picture comes after its two anchors in the packets, but between
+// them on the screen. The newest anchor is therefore held back until the next
+// anchor (or an 'S') arrives, the caller calls drain or the 128th subsequent
+// non-empty packet ends. A 'B' for an already shown anchor is too late.
+
+pub const DECODER_WORKBUF_LEN_MAX_INCL_WORST_CASE : base.u64 = 8 + (3 * 258 * 255)
+
+pub struct decoder? implements base.video_decoder(
+        // The size of the pictures that are in the work buffer. Both numbers
+        // are zero if there are none.
+        width  : base.u32[..= 255],
+        height : base.u32[..= 255],
+
+        // The work buffer is 8 bytes for the mark and then three cells. Each
+        // cell has room for one picture. The newest anchor is in the cell with
+        // the number last_cell, the anchor before it is in the previous cell
+        // and the next cell is free. The first cell comes after the last one.
+        last_cell   : base.u32[..= 2],
+        num_anchors : base.u32[..= 2],
+
+        // How many of the newest anchors are what the encoder intended.
+        num_good_anchors : base.u32[..= 2],
+
+        // A unit that was read, but that has not been decoded yet. Reading and
+        // decoding are separate steps because the work buffer might have to
+        // grow in between.
+        has_unit    : base.bool,
+        unit_type   : base.u8,
+        unit_value  : base.u8,
+        unit_width  : base.u32[..= 255],
+        unit_height : base.u32[..= 255],
+
+        // The newest anchor, if it was not handed out yet.
+        has_held    : base.bool,
+        held_is_due : base.bool,
+        held_age    : base.u32[..= 128],
+        held_tag    : base.u64,
+        held_index  : base.u32,
+        held_flags  : base.u32,
+
+        // What video_frame returns.
+        frame : base.video_frame,
+
+        in_packet   : base.bool,
+        packet_tag  : base.u64,
+        frame_index : base.u32,
+        draining    : base.bool,
+
+        skip_output : base.bool,
+
+        // The mark is a number that changes with every decoded picture. It is
+        // here and at the start of the work buffer. If the two differ, this is
+        // not the work buffer that holds the anchors. Zero means that nothing
+        // in the work buffer is needed.
+        mark      : base.u64,
+        num_bytes : base.u64,
+
+        // What the last call asked for, if it returned "$short workbuf".
+        reported_workbuf_need : base.u64,
+
+        util : base.utility,
+)
+
+pub func decoder.get_quirk_u64(key: base.u32) base.u64 {
+    if (args.key == base.QUIRK_SKIP_OUTPUT) and this.skip_output {
+        return 1
+    }
+    return 0
+}
+
+pub func decoder.set_quirk_u64!(key: base.u32, value: base.u64) base.status {
+    if args.key == base.QUIRK_SKIP_OUTPUT {
+        this.skip_output = args.value > 0
+        return ok
+    }
+    return base."#unsupported option"
+}
+
+pub func decoder.set_quirk_bytes!(key: base.u32, value: roslice base.u8) base.status {
+    return base."#unsupported option"
+}
+
+// configure ignores the configuration record. There is nothing to configure.
+pub func decoder.configure!(config: roslice base.u8) base.status {
+    if this.in_packet {
+        return base."#bad call sequence"
+    }
+    this.held_is_due = this.has_held
+    this.draining = false
+    this.num_anchors = 0
+    this.num_good_anchors = 0
+    return ok
+}
+
+pub func decoder.drain!() {
+    this.draining = true
+    if not this.in_packet {
+        this.held_is_due = this.has_held
+    }
+}
+
+pub func decoder.restart!() {
+    this.width = 0
+    this.height = 0
+    this.num_anchors = 0
+    this.num_good_anchors = 0
+    this.has_unit = false
+    this.has_held = false
+    this.held_is_due = false
+    this.in_packet = false
+    this.draining = false
+    this.mark = 0
+    this.reported_workbuf_need = 0
+}
+
+pub func decoder.video_frame() base.video_frame {
+    return this.frame
+}
+
+pub func decoder.workbuf_len() base.range_ii_u64 {
+    return this.util.make_range_ii_u64(
+            min_incl: this.workbuf_need(),
+            max_incl: DECODER_WORKBUF_LEN_MAX_INCL_WORST_CASE)
+}
+
+// workbuf_need returns how long the work buffer has to be for the next step. A
+// frame that is due comes before a new size takes effect.
+pri func decoder.workbuf_need() base.u64 {
+    if this.has_unit and (this.unit_type == 'I') and not this.held_is_due {
+        return 8 + ((3 * (this.unit_width + 3) * this.unit_height) as base.u64)
+    } else if this.height > 0 {
+        return 8 + ((3 * (this.width + 3) * this.height) as base.u64)
+    }
+    return 0
+}
+
+pub func decoder.decode_video_frame?(src: base.io_reader, tag: base.u64, workbuf: slice base.u8) {
+    var need   : base.u64
+    var status : base.status
+
+    // Nothing but a continue follows a yield. The resumed call does what a new
+    // call would do, because everything might be different: the source, the tag,
+    // the work buffer and, after a restart, this object.
+    while true {
+        // A non-empty packet starts even if we suspend before its first byte.
+        if this.in_packet {
+            if this.packet_tag <> args.tag {
+                return base."#bad call sequence"
+            }
+        } else if args.src.length() > 0 {
+            this.begin_packet!(tag: args.tag)
+        }
+
+        need = this.workbuf_need()
+        if args.workbuf.length() < need {
+            if this.reported_workbuf_need == need {
+                return base."#bad workbuf length"
+            }
+            this.reported_workbuf_need = need
+            yield? base."$short workbuf"
+            continue
+        }
+        this.reported_workbuf_need = 0
+
+        status = this.check_mark(workbuf: args.workbuf)
+        if status.is_error() {
+            return status
+        }
+
+        if this.held_is_due {
+            this.held_is_due = false
+            this.has_held = false
+            this.describe_frame!(
+                    tag: this.held_tag,
+                    index: this.held_index,
+                    flags: this.held_flags,
+                    cell: this.last_cell)
+            return ok
+        }
+
+        if this.has_unit {
+            status = this.decode_unit!(workbuf: args.workbuf)
+            return status
+        }
+
+        if args.src.length() > 0 {
+            status = this.read_unit!(src: args.src)
+            if not status.is_ok() {
+                return status
+            }
+            continue
+        }
+
+        if not this.in_packet {
+            if this.draining {
+                return base."@end of data"
+            }
+            return base."@end of packet"
+        }
+
+        // Deliver the newest anchor before ending the 128th later packet.
+        // Leave the packet open until the caller asks for its end.
+        if this.has_held and (this.draining or (this.held_age == 128)) {
+            this.held_is_due = true
+            continue
+        }
+        this.in_packet = false
+        if this.draining {
+            return base."@end of data"
+        }
+        return base."@end of packet"
+    }
+}
+
+pri func decoder.check_mark(workbuf: roslice base.u8) base.status {
+    if this.mark == 0 {
+        return ok
+    }
+    if args.workbuf.length() < 8 {
+        return base."#bad workbuf length"
+    }
+    if args.workbuf.peek_u64le() <> this.mark {
+        return base."#bad workbuf contents"
+    }
+    return ok
+}
+
+pri func decoder.begin_packet!(tag: base.u64) {
+    if this.has_held and (this.held_age < 128) {
+        this.held_age += 1
+    }
+    this.in_packet = true
+    this.packet_tag = args.tag
+    this.frame_index = 0
+    this.draining = false
+}
+
+// read_unit consumes at least one byte, if there are any.
+pri func decoder.read_unit!(src: base.io_reader) base.status {
+    if args.src.length() <= 0 {
+        return ok
+    }
+
+    this.unit_type = args.src.peek_u8()
+    if (this.unit_type == 'I') and (args.src.length() >= 4) {
+        this.unit_width = args.src.peek_u8_at(offset: 1) as base.u32
+        this.unit_height = args.src.peek_u8_at(offset: 2) as base.u32
+        this.unit_value = args.src.peek_u8_at(offset: 3)
+        if (this.unit_width > 0) and (this.unit_height > 0) {
+            args.src.skip_u32_fast!(actual: 4, worst_case: 4)
+            this.num_bytes ~mod+= 4
+            this.has_unit = true
+        }
+
+    } else if ((this.unit_type == 'P') or (this.unit_type == 'B')) and (args.src.length() >= 2) {
+        this.unit_value = args.src.peek_u8_at(offset: 1)
+        args.src.skip_u32_fast!(actual: 2, worst_case: 2)
+        this.num_bytes ~mod+= 2
+        this.has_unit = true
+
+    } else if this.unit_type == 'S' {
+        args.src.skip_u32_fast!(actual: 1, worst_case: 1)
+        this.num_bytes ~mod+= 1
+        this.has_unit = true
+    }
+
+    if this.has_unit {
+        // Only 'B' pictures come before the newest anchor.
+        if this.unit_type <> 'B' {
+            this.held_is_due = this.has_held
+        }
+        return ok
+    }
+
+    // The unit is unknown or truncated, so there is no telling where the next
+    // one starts. An anchor might have been lost.
+    while args.src.length() > 0 {
+        args.src.skip_u32_fast!(actual: 1, worst_case: 1)
+        this.num_bytes ~mod+= 1
+    }
+    this.num_good_anchors = 0
+    return base."@bad data skipped"
+}
+
+pri func decoder.decode_unit!(workbuf: slice base.u8) base.status {
+    var frame_index : base.u32
+    var num_refs    : base.u32[..= 2]
+    var flags       : base.u32
+    var cell        : base.u32[..= 2]
+
+    this.has_unit = false
+
+    // Number pictures in display order, even when skipping output. A B
+    // picture in the same packet as its second anchor takes that anchor's
+    // place and moves it one place later. A new packet has its own indices.
+    frame_index = this.frame_index
+    if (this.unit_type == 'B') and this.has_held and (this.held_age == 0) {
+        frame_index = this.held_index
+        this.held_index = this.frame_index
+    }
+    this.frame_index ~sat+= 1
+
+    num_refs = 1
+    if this.unit_type == 'B' {
+        num_refs = 2
+    } else if this.unit_type == 'I' {
+        num_refs = 0
+        if (this.width <> this.unit_width) or (this.height <> this.unit_height) {
+            this.width = this.unit_width
+            this.height = this.unit_height
+            this.num_anchors = 0
+            this.num_good_anchors = 0
+        }
+    }
+
+    if this.num_anchors < num_refs {
+        // This picture depends on something from before a restart.
+        return base."@no frame yet"
+    } else if (this.unit_type == 'B') and not this.has_held {
+        // This picture should have been shown before the newest anchor.
+        return base."@bad data skipped"
+    } else if this.skip_output and ((this.unit_type == 'B') or (this.unit_type == 'S')) {
+        return base."@no frame yet"
+    }
+    if this.num_good_anchors < num_refs {
+        flags = base.VIDEO_FRAME_FLAGS__DEGRADED
+    }
+
+    cell = this.last_cell
+    if this.unit_type <> 'S' {
+        cell = (this.last_cell + 1) % 3
+        this.write_cell!(workbuf: args.workbuf, cell: cell)
+        this.mark = this.num_bytes
+        if args.workbuf.length() >= 8 {
+            args.workbuf[.. 8].poke_u64le!(a: this.mark)
+        }
+    }
+
+    if (this.unit_type == 'B') or (this.unit_type == 'S') {
+        this.describe_frame!(tag: this.packet_tag, index: frame_index, flags: flags, cell: cell)
+        return ok
+    }
+
+    this.last_cell = cell
+    if this.num_anchors < 2 {
+        this.num_anchors += 1
+    }
+    if (this.num_good_anchors < 2) and (flags == 0) {
+        this.num_good_anchors += 1
+    }
+    this.held_tag = this.packet_tag
+    this.held_index = frame_index
+    this.held_flags = flags
+    this.has_held = true
+    this.held_age = 0
+    return base."@no frame yet"
+}
+
+// A format change takes effect only after any previous anchor is returned.
+pri func decoder.describe_frame!(tag: base.u64, index: base.u32, flags: base.u32, cell: base.u32[..= 2]) {
+    this.frame.set!(
+            tag: args.tag,
+            frame_index: args.index,
+            pixfmt: base.PIXEL_FORMAT__Y,
+            pixsub: base.PIXEL_SUBSAMPLING__NONE,
+            width: this.width,
+            height: this.height,
+            flags: args.flags)
+    this.frame.set_plane!(
+            p: 0,
+            offset: this.cell_offset(cell: args.cell),
+            stride: this.width + 3)
+}
+
+pri func decoder.cell_offset(cell: base.u32[..= 2]) base.u64 {
+    return 8 + ((args.cell * ((this.width + 3) * this.height)) as base.u64)
+}
+
+// write_cell calculates the samples of one picture. It also fills the three
+// bytes between two rows.
+//
+// The caller has already checked the length of the work buffer. The conditions
+// about it are for the compiler.
+pri func decoder.write_cell!(workbuf: slice base.u8, cell: base.u32[..= 2]) {
+    var i : base.u64
+    var j : base.u64
+    var k : base.u64
+    var n : base.u64
+    var c : base.u32[..= 255]
+
+    i = this.cell_offset(cell: args.cell)
+    j = this.cell_offset(cell: this.last_cell)
+    k = j
+    if this.unit_type == 'B' {
+        k = this.cell_offset(cell: (this.last_cell + 2) % 3)
+    }
+
+    n = ((this.width + 3) * this.height) as base.u64
+    while (n > 0) and
+            (i < args.workbuf.length()) and
+            (j < args.workbuf.length()) and
+            (k < args.workbuf.length()) {
+        if this.unit_type <> 'I' {
+            c = ((args.workbuf[j] as base.u32) + (args.workbuf[k] as base.u32)) / 2
+        }
+        args.workbuf[i] = (c as base.u8) ~mod+ this.unit_value
+        i ~mod+= 1
+        j ~mod+= 1
+        k ~mod+= 1
+        n -= 1
+    }
+}

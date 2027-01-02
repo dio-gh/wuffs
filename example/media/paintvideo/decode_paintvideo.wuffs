@@ -1,0 +1,661 @@
+// Copyright 2026 The Wuffs Authors.
+//
+// Licensed under the Apache License, Version 2.0 <LICENSE-APACHE or
+// https://www.apache.org/licenses/LICENSE-2.0> or the MIT license
+// <LICENSE-MIT or https://opensource.org/licenses/MIT>, at your
+// option. This file may not be copied, modified, or distributed
+// except according to those terms.
+//
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+
+// This package decodes a made-up video format whose pictures do not depend on
+// each other. It shows the parts of base.video_decoder that a predictive decoder
+// is not needed for:
+//
+//  - planar pictures with subsampled chroma, odd sizes and up to 10 bits per
+//    sample,
+//  - frames that the caller keeps reading while decoding goes on, and
+//  - jobs, for callers that have more than one thread.
+//
+// It is an example. It is not meant for real use.
+//
+// A packet is a list of units:
+//
+//  - 'F', width, height, depth. The format of the pictures that follow. The
+//    depth is 8 or 10 bits per sample.
+//  - 'P', value. A picture.
+//  - 'M', value. The same picture as 'P', but with multiple batches of jobs
+//    when the caller uses more than one worker. Each plane gets its own batch.
+//  - 'I', value. The same picture as 'P', but the first cell can be painted
+//    by a separately initialized worker. The work buffer describes the job.
+//  - 'H', value. A hidden picture. It is decoded, but there is no frame.
+//
+// All samples in a row are equal. In row y of plane p, the low 8 bits are the sum
+// of the value, p and y. If there are 10 bits then the high 2 bits are (p + 1).
+//
+// The configuration record is either empty or the last three bytes of an 'F'
+// unit.
+
+pub status "#unsupported bit depth"
+
+// There are at most 63 cells. Each of them has at most 512 bytes in a row, 255
+// rows of luma and twice 128 rows of chroma.
+pub const DECODER_WORKBUF_LEN_MAX_INCL_WORST_CASE : base.u64 = 8 + (63 * 512 * 511)
+
+// PIXEL_FORMAT_10_BIT is planar YCbCr, like base.PIXEL_FORMAT__YCBCR, but with 10
+// bits per sample. Each sample is stored as a little-endian base.u16.
+pri const PIXEL_FORMAT_10_BIT : base.u32 = 0x4002_0999
+
+// NO_CELL is one more than the highest number that a cell can have.
+pri const NO_CELL : base.u32 = 63
+
+pub struct decoder? implements base.parallel_worker, base.video_decoder(
+        // The format. The height is zero until it is known.
+        width            : base.u32[..= 255],
+        height           : base.u32[..= 255],
+        bytes_per_sample : base.u32[..= 2],
+
+        // The last successful configure call. A packet can change the
+        // current format, but it does not change where a seek starts.
+        config_width            : base.u32[..= 255],
+        config_height           : base.u32[..= 255],
+        config_bytes_per_sample : base.u32[..= 2],
+
+        // The work buffer starts with 4 job marks (one byte each) and a 4-byte
+        // description of the current batch. Each following cell holds one
+        // picture. The bits of held_cells are the cells still being read.
+        held_cells : base.u64,
+
+        // Where the cells of the current format start. This is not at the start
+        // of the work buffer if the caller still held cells of another size when
+        // the format changed.
+        first_cell        : base.u32[..= 63],
+        first_cell_offset : base.u64,
+
+        // A picture that was read, but that has not been decoded yet.
+        has_unit         : base.bool,
+        unit_value       : base.u8,
+        unit_is_shown    : base.bool,
+        unit_by_plane    : base.bool,
+        unit_independent : base.bool,
+        unit_frame_index : base.u32,
+
+        // The cell for that picture. Once it was chosen, it does not change until
+        // the picture is done, because jobs might already have written to it.
+        has_cell    : base.bool,
+        cell        : base.u32[..= 63],
+        cell_offset : base.u64,
+
+        num_workers      : base.u32,
+        jobs_are_pending : base.bool,
+
+        // Plane 3 means paint all three at once. Otherwise the three batches
+        // share one copy ID. Never reset this counter, even on restart.
+        plane   : base.u32[..= 3],
+        copy_id : base.u32[..= 0x3FFF_FFFF],
+
+        copy_invalidated : base.bool,
+
+        // What video_frame returns.
+        frame : base.video_frame,
+
+        in_packet   : base.bool,
+        packet_tag  : base.u64,
+        frame_index : base.u32,
+        draining    : base.bool,
+
+        skip_output : base.bool,
+
+        // What the last call asked for, if it returned "$short workbuf" or "$too
+        // many held frames".
+        reported_workbuf_need : base.u64,
+
+        util : base.utility,
+)
+
+pub func decoder.get_quirk_u64(key: base.u32) base.u64 {
+    if args.key == base.QUIRK_HELD_FRAMES {
+        return this.held_cells
+    } else if args.key == base.QUIRK_INDEPENDENT_WORKERS {
+        if this.jobs_are_pending and this.unit_independent and (this.cell == 0) {
+            return 1
+        }
+    } else if args.key == base.QUIRK_WORKER_COPY_ID {
+        // At saturation, stop offering reuse instead of recycling IDs.
+        if this.jobs_are_pending and (this.plane < 3) and
+                (not this.copy_invalidated) and (this.copy_id < 0x3FFF_FFFF) {
+            return this.copy_id as base.u64
+        }
+    } else if (args.key == base.QUIRK_SKIP_OUTPUT) and this.skip_output {
+        return 1
+    }
+    return 0
+}
+
+pub func decoder.set_quirk_u64!(key: base.u32, value: base.u64) base.status {
+    if args.key == base.QUIRK_HELD_FRAMES {
+        if this.held_cells <> args.value {
+            // Something has changed, so it makes sense to try again.
+            this.reported_workbuf_need = 0
+            this.copy_invalidated = true
+        }
+        this.held_cells = args.value
+        if (args.value == 0) and not this.has_cell {
+            // A batch already in progress still needs its original layout,
+            // even if the last reader of an older format has finished.
+            this.first_cell = 0
+            this.first_cell_offset = 0
+        }
+        return ok
+    } else if args.key == base.QUIRK_SKIP_OUTPUT {
+        this.copy_invalidated = true
+        this.skip_output = args.value > 0
+        return ok
+    }
+    return base."#unsupported option"
+}
+
+pub func decoder.set_quirk_bytes!(key: base.u32, value: roslice base.u8) base.status {
+    return base."#unsupported option"
+}
+
+pub func decoder.configure!(config: roslice base.u8) base.status {
+    var status : base.status
+
+    if this.in_packet {
+        return base."#bad call sequence"
+    }
+    if args.config.length() > 0 {
+        if args.config.length() < 3 {
+            return base."#bad data"
+        }
+        status = this.set_format!(
+                width: args.config[0] as base.u32,
+                height: args.config[1] as base.u32,
+                depth: args.config[2])
+        if not status.is_ok() {
+            return status
+        }
+    } else {
+        this.change_format!(width: 0, height: 0, bytes_per_sample: 0)
+    }
+    this.config_width = this.width
+    this.config_height = this.height
+    this.config_bytes_per_sample = this.bytes_per_sample
+    this.draining = false
+    return ok
+}
+
+pub func decoder.drain!() {
+    this.copy_invalidated = true
+    this.draining = true
+}
+
+// restart keeps the configuration and the cells that readers still hold.
+pub func decoder.restart!() {
+    this.has_unit = false
+    this.has_cell = false
+    this.jobs_are_pending = false
+    this.in_packet = false
+    this.draining = false
+    this.reported_workbuf_need = 0
+    this.change_format!(
+            width: this.config_width,
+            height: this.config_height,
+            bytes_per_sample: this.config_bytes_per_sample)
+}
+
+pub func decoder.video_frame() base.video_frame {
+    return this.frame
+}
+
+// workbuf_len says how long the work buffer has to be for the next step, given what
+// the caller holds. It returns an empty range if the caller holds so many cells
+// that no length would help.
+pub func decoder.workbuf_len() base.range_ii_u64 {
+    return this.util.make_range_ii_u64(
+            min_incl: this.workbuf_need(),
+            max_incl: DECODER_WORKBUF_LEN_MAX_INCL_WORST_CASE)
+}
+
+pub func decoder.set_num_workers!(n: base.u32) {
+    this.copy_invalidated = true
+    this.num_workers = args.n
+}
+
+pub func decoder.num_jobs() base.u32 {
+    if this.jobs_are_pending {
+        return 4
+    }
+    return 0
+}
+
+// run_job paints a quarter of the rows. Each thread has its own decoder
+// copy or, when permitted, an independently initialized worker. Job j writes
+// only mark j and rows [height*j/4, height*(j+1)/4) of each selected plane.
+// Only the original writes the four descriptor bytes, between batches.
+pub func decoder.run_job!(job: base.u32, workbuf: slice base.u8) base.status {
+    var plane : base.u32[..= 3]
+    var batch : base.u32
+
+    if args.job >= 4 {
+        return base."#bad argument"
+    } else if (args.workbuf.length() < this.workbuf_need()) or (args.workbuf.length() < 8) {
+        return base."#bad workbuf length"
+    }
+    plane = this.plane
+    if not this.jobs_are_pending {
+        // A separately initialized worker never receives a packet. All
+        // inputs to paint_band come from this batch, even if the worker has
+        // already run other jobs. Validate before writing any shared byte.
+        if (args.workbuf[4] <> 0xE3) and (args.workbuf[4] <> 0xF3) {
+            return base."#bad argument"
+        }
+        this.bytes_per_sample = 1
+        if args.workbuf[4] == 0xF3 {
+            this.bytes_per_sample = 2
+        }
+        this.width = args.workbuf[5] as base.u32
+        this.height = args.workbuf[6] as base.u32
+        this.unit_value = args.workbuf[7]
+        if (this.width == 0) or (this.height == 0) {
+            return base."#bad workbuf contents"
+        }
+        this.cell_offset = 8
+        if args.workbuf.length() < (8 + (this.plane_offset(p: 3) as base.u64)) {
+            return base."#bad workbuf length"
+        }
+        plane = 3
+    } else if plane < 3 {
+        // A copy may have missed either earlier plane. Only the original
+        // writes the batch description, before the workers start. All other
+        // inputs (picture, format and cell) are fixed for the three batches.
+        batch = args.workbuf[4 .. 8].peek_u32le()
+        if ((batch >> 2) <> this.copy_id) or ((batch & 3) == 3) {
+            return base."#bad workbuf contents"
+        }
+        plane = batch & 3
+    }
+    this.paint_band!(workbuf: args.workbuf, band: args.job, plane: plane)
+    if args.workbuf.length() >= 8 {
+        args.workbuf[args.job] = 1
+    }
+    return ok
+}
+
+pri func decoder.workbuf_need() base.u64 {
+    var cell : base.u32[..= 63]
+
+    if not this.has_unit {
+        return 0
+    } else if this.has_cell {
+        return this.cell_offset ~mod+ (this.plane_offset(p: 3) as base.u64)
+    }
+    cell = this.free_cell()
+    if cell == NO_CELL {
+        return 0xFFFF_FFFF_FFFF_FFFF
+    }
+    return this.offset_of_cell(cell: cell) ~mod+ (this.plane_offset(p: 3) as base.u64)
+}
+
+// would_fit_if_nothing_was_held tells a lack of memory from a lack of free cells.
+// In the second case, the caller can wait for a release or bring a longer work
+// buffer.
+pri func decoder.would_fit_if_nothing_was_held(workbuf_length: base.u64) base.bool {
+    return (not this.has_cell) and
+            ((8 + (this.plane_offset(p: 3) as base.u64)) <= args.workbuf_length)
+}
+
+// free_cell returns the cell with the lowest number that the caller does not
+// hold, whether or not the work buffer is long enough for it.
+pri func decoder.free_cell() base.u32[..= 63] {
+    var cell : base.u32[..= 63]
+
+    cell = this.first_cell
+    while (cell < NO_CELL) and (((this.held_cells >> cell) & 1) <> 0) {
+        cell += 1
+    }
+    return cell
+}
+
+pri func decoder.offset_of_cell(cell: base.u32[..= 63]) base.u64 {
+    return (8 ~mod+ this.first_cell_offset) ~mod+
+            (((args.cell ~sat- this.first_cell) as base.u64) *
+            (this.plane_offset(p: 3) as base.u64))
+}
+
+// stride returns the number of bytes from one row to the next. It is a multiple
+// of 8 and the same for all planes.
+pri func decoder.stride() base.u32[..= 512] {
+    return (((this.width * this.bytes_per_sample) + 7) / 8) * 8
+}
+
+// plane_offset returns where a plane starts, counted from the start of its cell.
+// The end of the last plane (when p is 3) is also the length of the cell.
+pri func decoder.plane_offset(p: base.u32[..= 3]) base.u32[..= 0x3_FE00] {
+    if args.p > 0 {
+        return this.stride() * (this.height + ((args.p - 1) * ((this.height + 1) / 2)))
+    }
+    return 0
+}
+
+pub func decoder.decode_video_frame?(src: base.io_reader, tag: base.u64, workbuf: slice base.u8) {
+    var need   : base.u64
+    var status : base.status
+
+    // Nothing but a continue follows a yield. The resumed call does what a new
+    // call would do, because everything might be different: the source, the tag,
+    // the work buffer and, after a restart, this object.
+    while true {
+        // A non-empty packet starts even if we suspend before its first byte.
+        if this.in_packet {
+            if this.packet_tag <> args.tag {
+                return base."#bad call sequence"
+            }
+        } else if args.src.length() > 0 {
+            this.begin_packet!(tag: args.tag)
+        }
+
+        need = this.workbuf_need()
+        if args.workbuf.length() < need {
+            if this.reported_workbuf_need == need {
+                return base."#bad workbuf length"
+            }
+            this.reported_workbuf_need = need
+            if (need > DECODER_WORKBUF_LEN_MAX_INCL_WORST_CASE) or
+                    this.would_fit_if_nothing_was_held(workbuf_length: args.workbuf.length()) {
+                yield? base."$too many held frames"
+                continue
+            }
+            yield? base."$short workbuf"
+            continue
+        }
+        this.reported_workbuf_need = 0
+
+        if this.has_unit {
+            if not this.has_cell {
+                this.choose_cell!()
+                this.plane = 3
+                if this.num_workers > 1 {
+                    if this.unit_by_plane {
+                        this.plane = 0
+                        this.copy_invalidated = false
+                        if this.copy_id < 0x3FFF_FFFF {
+                            this.copy_id += 1
+                        }
+                    }
+                    this.begin_batch!(workbuf: args.workbuf)
+                    yield? base."$pending jobs"
+                    continue
+                }
+            }
+            this.finish_batch!(workbuf: args.workbuf)
+            if this.plane < 2 {
+                this.plane += 1
+                this.begin_batch!(workbuf: args.workbuf)
+                yield? base."$pending jobs"
+                continue
+            }
+            status = this.finish_picture!()
+            return status
+        }
+
+        if args.src.length() > 0 {
+            status = this.read_unit!(src: args.src)
+            if not status.is_ok() {
+                return status
+            }
+            continue
+        }
+
+        this.in_packet = false
+        if this.draining {
+            return base."@end of data"
+        }
+        return base."@end of packet"
+    }
+}
+
+pri func decoder.begin_packet!(tag: base.u64) {
+    this.in_packet = true
+    this.packet_tag = args.tag
+    this.frame_index = 0
+    this.draining = false
+}
+
+// read_unit consumes at least one byte, if there are any.
+pri func decoder.read_unit!(src: base.io_reader) base.status {
+    var c8     : base.u8
+    var width  : base.u32[..= 255]
+    var height : base.u32[..= 255]
+    var status : base.status
+
+    if args.src.length() <= 0 {
+        return ok
+    }
+
+    c8 = args.src.peek_u8()
+    if (c8 == 'F') and (args.src.length() >= 4) {
+        width = args.src.peek_u8_at(offset: 1) as base.u32
+        height = args.src.peek_u8_at(offset: 2) as base.u32
+        c8 = args.src.peek_u8_at(offset: 3)
+        args.src.skip_u32_fast!(actual: 4, worst_case: 4)
+        status = this.set_format!(width: width, height: height, depth: c8)
+        if status == base."#bad data" {
+            return base."@bad data skipped"
+        }
+        return status
+
+    } else if ((c8 == 'P') or (c8 == 'H') or (c8 == 'M') or (c8 == 'I')) and
+            (args.src.length() >= 2) {
+        this.unit_value = args.src.peek_u8_at(offset: 1)
+        args.src.skip_u32_fast!(actual: 2, worst_case: 2)
+
+        // Pictures count even if they are not decoded.
+        this.unit_is_shown = c8 <> 'H'
+        this.unit_by_plane = c8 == 'M'
+        this.unit_independent = c8 == 'I'
+        this.unit_frame_index = this.frame_index
+        if this.unit_is_shown {
+            this.frame_index ~sat+= 1
+        }
+        if this.skip_output or (this.height == 0) {
+            return base."@no frame yet"
+        }
+        if this.held_cells == 0 {
+            this.first_cell = 0
+            this.first_cell_offset = 0
+        }
+        this.has_unit = true
+        return ok
+    }
+
+    // The unit is unknown or truncated, so there is no telling where the next
+    // one starts.
+    while args.src.length() > 0 {
+        args.src.skip_u32_fast!(actual: 1, worst_case: 1)
+    }
+    return base."@bad data skipped"
+}
+
+// set_format changes nothing if it does not return ok.
+pri func decoder.set_format!(width: base.u32[..= 255], height: base.u32[..= 255], depth: base.u8) base.status {
+    var bytes_per_sample : base.u32[..= 2]
+
+    if (args.width == 0) or (args.height == 0) {
+        return base."#bad data"
+    }
+    if args.depth == 8 {
+        bytes_per_sample = 1
+    } else if args.depth == 10 {
+        bytes_per_sample = 2
+    } else {
+        return "#unsupported bit depth"
+    }
+
+    this.change_format!(width: args.width, height: args.height, bytes_per_sample: bytes_per_sample)
+    return ok
+}
+
+pri func decoder.change_format!(width: base.u32[..= 255], height: base.u32[..= 255], bytes_per_sample: base.u32[..= 2]) {
+    if (this.width == args.width) and
+            (this.height == args.height) and
+            (this.bytes_per_sample == args.bytes_per_sample) {
+        return nothing
+    }
+
+    // Leave the cells alone that the caller still reads. They have the old size.
+    while (this.first_cell < NO_CELL) and ((this.held_cells >> this.first_cell) <> 0) {
+        this.first_cell_offset ~mod+= this.plane_offset(p: 3) as base.u64
+        this.first_cell += 1
+    }
+
+    this.width = args.width
+    this.height = args.height
+    this.bytes_per_sample = args.bytes_per_sample
+}
+
+pri func decoder.choose_cell!() {
+    this.cell = this.free_cell()
+    this.cell_offset = this.offset_of_cell(cell: this.cell)
+    this.has_cell = true
+}
+
+pri func decoder.begin_batch!(workbuf: slice base.u8) {
+    this.jobs_are_pending = true
+    if args.workbuf.length() >= 8 {
+        args.workbuf[.. 4].poke_u32le!(a: 0)
+        if this.unit_independent and (this.cell == 0) {
+            // Cell zero always starts at byte 8. The low two bits of these
+            // format codes distinguish them from all three plane numbers.
+            args.workbuf[4] = 0xE3
+            if this.bytes_per_sample == 2 {
+                args.workbuf[4] = 0xF3
+            }
+            args.workbuf[5] = this.width as base.u8
+            args.workbuf[6] = this.height as base.u8
+            args.workbuf[7] = this.unit_value
+        } else if this.plane < 3 {
+            args.workbuf[4 .. 8].poke_u32le!(a: (this.copy_id << 2) | this.plane)
+        } else {
+            args.workbuf[4 .. 8].poke_u32le!(a: 0)
+        }
+    }
+}
+
+// finish_batch does everything that no job has done. Painting a band again, after a
+// job that did not get to its end, is safe. All jobs have ended by now, and
+// painting overwrites the band without reading anything from the work buffer.
+pri func decoder.finish_batch!(workbuf: slice base.u8) {
+    var band    : base.u32[..= 4]
+    var is_done : base.bool
+
+    while band < 4 {
+        is_done = false
+        if this.jobs_are_pending and (args.workbuf.length() >= 8) {
+            is_done = args.workbuf[band] <> 0
+        }
+        if not is_done {
+            this.paint_band!(workbuf: args.workbuf, band: band, plane: this.plane)
+        }
+        band += 1
+    }
+
+    if this.jobs_are_pending and (args.workbuf.length() >= 8) {
+        args.workbuf[4 .. 8].poke_u32le!(a: 0)
+    }
+    this.jobs_are_pending = false
+}
+
+pri func decoder.finish_picture!() base.status {
+    var pixfmt : base.u32
+    var p      : base.u32[..= 3]
+
+    this.has_cell = false
+    this.has_unit = false
+    if not this.unit_is_shown {
+        return base."@no frame yet"
+    }
+
+    pixfmt = base.PIXEL_FORMAT__YCBCR
+    if this.bytes_per_sample == 2 {
+        pixfmt = PIXEL_FORMAT_10_BIT
+    }
+    this.frame.set!(
+            tag: this.packet_tag,
+            frame_index: this.unit_frame_index,
+            pixfmt: pixfmt,
+            pixsub: base.PIXEL_SUBSAMPLING__420,
+            width: this.width,
+            height: this.height,
+            flags: 0)
+    this.frame.set_cell!(cell: this.cell)
+    while p < 3 {
+        this.frame.set_plane!(
+                p: p,
+                offset: this.cell_offset ~mod+ (this.plane_offset(p: p) as base.u64),
+                stride: this.stride())
+        p += 1
+    }
+    return ok
+}
+
+// paint_band calculates one quarter of the rows of a plane, or of all planes.
+//
+// The caller has already checked the length of the work buffer. The condition
+// about it is for the compiler.
+pri func decoder.paint_band!(workbuf: slice base.u8, band: base.u32[..= 3], plane: base.u32[..= 3]) {
+    var p        : base.u32[..= 3]
+    var num_rows : base.u32[..= 255]
+    var width    : base.u32[..= 510]
+    var y        : base.u32
+    var y_end    : base.u32
+    var lo       : base.u64
+    var hi       : base.u64
+
+    while p < 3 {
+        if (args.plane < 3) and (args.plane <> p) {
+            p += 1
+            continue
+        }
+        num_rows = this.height
+        width = this.width * this.bytes_per_sample
+        if p > 0 {
+            num_rows = (this.height + 1) / 2
+            width = ((this.width + 1) / 2) * this.bytes_per_sample
+        }
+
+        y = (num_rows * args.band) / 4
+        y_end = (num_rows * (args.band + 1)) / 4
+        while y < y_end,
+                inv p < 3,
+        {
+            lo = (this.cell_offset ~mod+ (this.plane_offset(p: p) as base.u64)) ~mod+
+                    ((y as base.u64) * (this.stride() as base.u64))
+            hi = lo ~mod+ (width as base.u64)
+            if (lo <= hi) and (hi <= args.workbuf.length()) {
+                this.paint_row!(
+                        dst: args.workbuf[lo .. hi],
+                        low: ((((this.unit_value as base.u32) + p) ~mod+ y) & 0xFF) as base.u8,
+                        high: (p + 1) as base.u8)
+            }
+            y ~mod+= 1
+        }
+        p += 1
+    }
+}
+
+pri func decoder.paint_row!(dst: slice base.u8, low: base.u8, high: base.u8) {
+    var s : slice base.u8
+
+    if this.bytes_per_sample == 1 {
+        iterate (s = args.dst)(length: 1, advance: 1, unroll: 1) {
+            s[0] = args.low
+        }
+        return nothing
+    }
+    iterate (s = args.dst)(length: 2, advance: 2, unroll: 1) {
+        s[0] = args.low
+        s[1] = args.high
+    }
+}

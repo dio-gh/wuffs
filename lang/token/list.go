@@ -511,6 +511,9 @@ const (
 
 	IDDecodeFrameOptions = ID(0x158)
 
+	IDAudioFrame = ID(0x15A)
+	IDVideoFrame = ID(0x15B)
+
 	IDCanUndoByte     = ID(0x160)
 	IDCountSince      = ID(0x161)
 	IDHistoryLength   = ID(0x162)
@@ -962,6 +965,9 @@ var builtInsByID = [nBuiltInIDs]string{
 
 	IDDecodeFrameOptions: "decode_frame_options",
 
+	IDAudioFrame: "audio_frame",
+	IDVideoFrame: "video_frame",
+
 	IDCanUndoByte:     "can_undo_byte",
 	IDCountSince:      "count_since",
 	IDHistoryLength:   "history_length",
@@ -977,8 +983,8 @@ var builtInsByID = [nBuiltInIDs]string{
 	IDSkipU32:         "skip_u32",
 	IDSkipU32Fast:     "skip_u32_fast",
 
-	IDCopyFromSlice:                                               "copy_from_slice",
-	IDLimitedCopyU32FromHistory:                                   "limited_copy_u32_from_history",
+	IDCopyFromSlice:             "copy_from_slice",
+	IDLimitedCopyU32FromHistory: "limited_copy_u32_from_history",
 	IDLimitedCopyU32FromHistory8ByteChunksDistance1Fast:           "limited_copy_u32_from_history_8_byte_chunks_distance_1_fast",
 	IDLimitedCopyU32FromHistory8ByteChunksDistance1FastReturnCusp: "limited_copy_u32_from_history_8_byte_chunks_distance_1_fast_return_cusp",
 	IDLimitedCopyU32FromHistory8ByteChunksFast:                    "limited_copy_u32_from_history_8_byte_chunks_fast",

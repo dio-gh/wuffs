@@ -61,6 +61,9 @@ var embedBaseIOPrivateH EmbeddedString
 //go:embed base/io-public.h
 var embedBaseIOPublicH EmbeddedString
 
+//go:embed base/media-public.h
+var embedBaseMediaPublicH EmbeddedString
+
 //go:embed base/range-private.h
 var embedBaseRangePrivateH EmbeddedString
 
