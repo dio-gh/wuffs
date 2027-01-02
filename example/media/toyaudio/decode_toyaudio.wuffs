@@ -1,0 +1,411 @@
+// Copyright 2026 The Wuffs Authors.
+//
+// Licensed under the Apache License, Version 2.0 <LICENSE-APACHE or
+// https://www.apache.org/licenses/LICENSE-2.0> or the MIT license
+// <LICENSE-MIT or https://opensource.org/licenses/MIT>, at your
+// option. This file may not be copied, modified, or distributed
+// except according to those terms.
+//
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+
+// This package decodes a made-up audio format. It shows what a decoder with a
+// configuration record, history and delayed output looks like as a
+// base.audio_decoder. It is an example. It is not meant for real use.
+//
+// The configuration record is 12 bytes long. All numbers are little-endian:
+//
+//  - 4 bytes: samples per second (non-zero),
+//  - 1 byte:  number of channels, from 1 to 8,
+//  - 1 byte:  bits per sample: 8, 16, 24 or 32,
+//  - 2 bytes: number of priming samples at the start of the stream,
+//  - 4 bytes: channel mask, or zero.
+//
+// A packet is a list of blocks. A block starts with one byte. Its low 7 bits are
+// the number of samples per channel. Then comes one signed number for each
+// channel. If the first byte's high bit is set then this number is the channel's
+// value, otherwise it is added to the channel's previous value. Within a block,
+// all samples of a channel are equal.
+//
+// A block is handed out when the next one arrives (even if it is damaged), or
+// after a call to drain. This stands for the delay of formats whose blocks overlap.
+
+pub const DECODER_WORKBUF_LEN_MAX_INCL_WORST_CASE : base.u64 = 8 + (4 * 127 * 8)
+
+pub status "#unsupported bits per sample"
+pub status "#unsupported number of channels"
+
+pub struct decoder? implements base.audio_decoder(
+        // These come from the configuration record. There are zero channels until
+        // there is one.
+        sample_rate     : base.u32,
+        num_channels    : base.u32[..= 8],
+        bits_per_sample : base.u32[..= 32],
+        channel_mask    : base.u32,
+
+        // How many priming samples are still to come.
+        num_priming_samples : base.u32[..= 0xFFFF],
+
+        // The channels' values, shifted left so that they use all 32 bits. They
+        // are not good if some of the numbers that they depend on are missing.
+        values          : array[8] base.u32,
+        values_are_good : base.bool,
+
+        // A block that was read, but that has not been decoded yet. Reading and
+        // decoding are separate steps because the work buffer might have to
+        // grow in between.
+        has_unit         : base.bool,
+        unit_num_samples : base.u32[..= 127],
+
+        // The newest block, if it was not handed out yet.
+        has_held    : base.bool,
+        held_is_due : base.bool,
+        held        : base.audio_frame,
+
+        // What audio_frame returns.
+        frame : base.audio_frame,
+
+        in_packet    : base.bool,
+        packet_tag   : base.u64,
+        sample_index : base.u64,
+        draining     : base.bool,
+
+        skip_output : base.bool,
+
+        // The mark is a number that changes with every decoded block. It is here
+        // and at the start of the work buffer. If the two differ, this is not the
+        // work buffer that holds the held block. Zero means that nothing in the
+        // work buffer is needed.
+        mark      : base.u64,
+        num_bytes : base.u64,
+
+        // What the last call asked for, if it returned "$short workbuf".
+        reported_workbuf_need : base.u64,
+
+        util : base.utility,
+)
+
+pub func decoder.get_quirk_u64(key: base.u32) base.u64 {
+    if (args.key == base.QUIRK_SKIP_OUTPUT) and this.skip_output {
+        return 1
+    }
+    return 0
+}
+
+pub func decoder.set_quirk_u64!(key: base.u32, value: base.u64) base.status {
+    if args.key == base.QUIRK_SKIP_OUTPUT {
+        this.skip_output = args.value > 0
+        return ok
+    }
+    return base."#unsupported option"
+}
+
+pub func decoder.set_quirk_bytes!(key: base.u32, value: roslice base.u8) base.status {
+    return base."#unsupported option"
+}
+
+pub func decoder.configure!(config: roslice base.u8) base.status {
+    var num_channels    : base.u32[..= 255]
+    var bits_per_sample : base.u32[..= 255]
+    var c               : base.u32
+
+    // Nothing changes unless everything is fine.
+    if this.in_packet {
+        return base."#bad call sequence"
+    } else if args.config.length() < 12 {
+        return base."#bad data"
+    }
+    if args.config[.. 4].peek_u32le() == 0 {
+        return base."#bad data"
+    }
+    num_channels = args.config[4] as base.u32
+    if (num_channels < 1) or (num_channels > 8) {
+        return "#unsupported number of channels"
+    }
+    bits_per_sample = args.config[5] as base.u32
+    if (bits_per_sample <> 8) and (bits_per_sample <> 16) and
+            (bits_per_sample <> 24) and (bits_per_sample <> 32) {
+        return "#unsupported bits per sample"
+    }
+
+    this.sample_rate = args.config[.. 4].peek_u32le()
+    this.num_channels = num_channels.min(no_more_than: 8)
+    this.bits_per_sample = bits_per_sample.min(no_more_than: 32)
+    this.num_priming_samples = args.config[6 .. 8].peek_u16le() as base.u32
+    this.channel_mask = args.config[8 .. 12].peek_u32le()
+
+    // At the start of a stream, all values are known to be zero.
+    while c < 8 {
+        this.values[c] = 0
+        c += 1
+    }
+    this.values_are_good = true
+
+    this.held_is_due = this.has_held
+    this.draining = false
+    return ok
+}
+
+pub func decoder.drain!() {
+    this.draining = true
+    if not this.in_packet {
+        this.held_is_due = this.has_held
+    }
+}
+
+pub func decoder.restart!() {
+    var c : base.u32
+
+    while c < 8 {
+        this.values[c] = 0
+        c += 1
+    }
+    this.values_are_good = false
+    this.num_priming_samples = 0
+    this.has_unit = false
+    this.has_held = false
+    this.held_is_due = false
+    this.in_packet = false
+    this.draining = false
+    this.mark = 0
+    this.reported_workbuf_need = 0
+}
+
+pub func decoder.audio_frame() base.audio_frame {
+    return this.frame
+}
+
+pub func decoder.workbuf_len() base.range_ii_u64 {
+    return this.util.make_range_ii_u64(
+            min_incl: this.workbuf_need(),
+            max_incl: DECODER_WORKBUF_LEN_MAX_INCL_WORST_CASE)
+}
+
+// workbuf_need returns how long the work buffer has to be for the next step. A
+// block that is due comes before a new configuration takes effect.
+pri func decoder.workbuf_need() base.u64 {
+    if this.held_is_due {
+        return 8 + (4 *
+                (this.held.num_channels() as base.u64) *
+                (this.held.num_samples() as base.u64))
+    } else if this.num_channels > 0 {
+        return 8 + (4 * 127 * (this.num_channels as base.u64))
+    }
+    return 0
+}
+
+pub func decoder.decode_audio_frame?(src: base.io_reader, tag: base.u64, workbuf: slice base.u8) {
+    var need   : base.u64
+    var status : base.status
+
+    // Nothing but a continue follows a yield. The resumed call does what a new
+    // call would do, because everything might be different: the source, the tag,
+    // the work buffer and, after a restart, this object.
+    while true {
+        // A non-empty packet starts even if we suspend before its first byte.
+        if this.in_packet {
+            if this.packet_tag <> args.tag {
+                return base."#bad call sequence"
+            }
+        } else if args.src.length() > 0 {
+            if this.num_channels == 0 {
+                // There was no call to configure.
+                return base."#bad call sequence"
+            }
+            this.begin_packet!(tag: args.tag)
+        }
+
+        need = this.workbuf_need()
+        if args.workbuf.length() < need {
+            if this.reported_workbuf_need == need {
+                return base."#bad workbuf length"
+            }
+            this.reported_workbuf_need = need
+            yield? base."$short workbuf"
+            continue
+        }
+        this.reported_workbuf_need = 0
+
+        status = this.check_mark(workbuf: args.workbuf)
+        if status.is_error() {
+            return status
+        }
+
+        if this.held_is_due {
+            this.held_is_due = false
+            this.has_held = false
+            this.frame = this.held
+            this.mark = 0
+            return ok
+        }
+
+        if this.has_unit {
+            status = this.decode_unit!(workbuf: args.workbuf)
+            return status
+        }
+
+        if args.src.length() > 0 {
+            status = this.read_unit!(src: args.src)
+            if not status.is_ok() {
+                return status
+            }
+            continue
+        }
+
+        if not this.in_packet {
+            if this.draining {
+                return base."@end of data"
+            }
+            return base."@end of packet"
+        }
+
+        if this.draining and this.has_held {
+            this.held_is_due = true
+            continue
+        }
+        this.in_packet = false
+        if this.draining {
+            return base."@end of data"
+        }
+        return base."@end of packet"
+    }
+}
+
+pri func decoder.check_mark(workbuf: roslice base.u8) base.status {
+    if this.mark == 0 {
+        return ok
+    }
+    if args.workbuf.length() < 8 {
+        return base."#bad workbuf length"
+    }
+    if args.workbuf.peek_u64le() <> this.mark {
+        return base."#bad workbuf contents"
+    }
+    return ok
+}
+
+pri func decoder.begin_packet!(tag: base.u64) {
+    this.in_packet = true
+    this.packet_tag = args.tag
+    this.sample_index = 0
+    this.draining = false
+}
+
+// read_unit consumes at least one byte, if there are any.
+pri func decoder.read_unit!(src: base.io_reader) base.status {
+    var c8 : base.u8
+    var c  : base.u32
+    var i  : base.u32
+    var v  : base.u32
+
+    if args.src.length() <= 0 {
+        return ok
+    }
+
+    c8 = args.src.peek_u8()
+    if ((c8 & 0x7F) == 0) or (args.src.length() < this.block_length()) {
+        // There is no telling where the next block starts.
+        while args.src.length() > 0 {
+            args.src.skip_u32_fast!(actual: 1, worst_case: 1)
+            this.num_bytes ~mod+= 1
+        }
+        this.values_are_good = false
+        this.held_is_due = this.has_held
+        return base."@bad data skipped"
+    }
+
+    args.src.skip_u32_fast!(actual: 1, worst_case: 1)
+    this.num_bytes ~mod+= this.block_length()
+
+    while (c < 8) and (c < this.num_channels) {
+        // Each byte enters at the top and moves down. The last one stays there.
+        v = 0
+        i = 0
+        while (i < this.bits_per_sample) and (args.src.length() > 0),
+                inv c < 8,
+        {
+            v = (v >> 8) | ((args.src.peek_u8() as base.u32) << 24)
+            args.src.skip_u32_fast!(actual: 1, worst_case: 1)
+            i ~mod+= 8
+        }
+        if c8 < 0x80 {
+            v ~mod+= this.values[c]
+        }
+        this.values[c] = v
+        c += 1
+    }
+    if c8 >= 0x80 {
+        this.values_are_good = true
+    }
+
+    this.unit_num_samples = (c8 & 0x7F) as base.u32
+    this.has_unit = true
+    this.held_is_due = this.has_held
+    return ok
+}
+
+pri func decoder.block_length() base.u64 {
+    return 1 + ((this.num_channels * (this.bits_per_sample / 8)) as base.u64)
+}
+
+pri func decoder.decode_unit!(workbuf: slice base.u8) base.status {
+    var sample_index : base.u64
+    var n            : base.u32[..= 127]
+    var flags        : base.u32
+
+    this.has_unit = false
+
+    // Samples count even if they are not handed out.
+    sample_index = this.sample_index
+    this.sample_index ~sat+= this.unit_num_samples as base.u64
+    n = this.num_priming_samples.min(no_more_than: this.unit_num_samples)
+    this.num_priming_samples ~sat-= n
+
+    if this.skip_output {
+        return base."@no frame yet"
+    }
+
+    if not this.values_are_good {
+        flags = base.AUDIO_FRAME_FLAGS__DEGRADED
+    }
+    this.held.set!(
+            tag: this.packet_tag,
+            sample_index: sample_index,
+            sample_rate: this.sample_rate,
+            num_channels: this.num_channels,
+            channel_mask: this.channel_mask as base.u64,
+            bits_per_sample: this.bits_per_sample,
+            num_samples: this.unit_num_samples,
+            offset: 8,
+            flags: flags)
+    this.held.set_num_priming_samples!(n: n)
+    this.has_held = true
+
+    this.write_samples!(workbuf: args.workbuf)
+    this.mark = this.num_bytes
+    if args.workbuf.length() >= 8 {
+        args.workbuf[.. 8].poke_u64le!(a: this.mark)
+    }
+    return base."@no frame yet"
+}
+
+// write_samples writes the interleaved samples of one block.
+//
+// The caller has already checked the length of the work buffer. The conditions
+// about it are for the compiler.
+pri func decoder.write_samples!(workbuf: slice base.u8) {
+    var j : base.u64
+    var s : slice base.u8
+    var c : base.u32[..= 7]
+
+    j = 8 + (4 * (this.num_channels as base.u64) * (this.unit_num_samples as base.u64))
+    if j > args.workbuf.length() {
+        return nothing
+    }
+    iterate (s = args.workbuf[8 .. j])(length: 4, advance: 4, unroll: 1) {
+        s.poke_u32le!(a: this.values[c])
+        c = (c + 1) & 7
+        if c >= this.num_channels {
+            c = 0
+        }
+    }
+}

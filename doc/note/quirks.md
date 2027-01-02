@@ -73,6 +73,15 @@ Common quirks:
   codec) but, if it does affect behavior, it typically trades off in the other
   direction: higher quality and/or tighter (smaller output) but also slower,
   heavier, etc.
+- [`WUFFS_BASE__QUIRK_HELD_FRAMES`](/doc/std/video-decoders.md#held-frames)
+  tells a video decoder which cells the caller is still reading.
+- [`WUFFS_BASE__QUIRK_SKIP_OUTPUT`](/doc/std/video-decoders.md#skipping-output)
+  tells a media decoder that the caller can skip the packet's output.
+- [`WUFFS_BASE__QUIRK_WORKER_COPY_ID`](/doc/std/video-decoders.md#optional-worker-copy-reuse)
+  is a read-only hint for reusing worker copies between batches of jobs.
+- [`WUFFS_BASE__QUIRK_INDEPENDENT_WORKERS`](/doc/std/video-decoders.md#optional-independent-workers)
+  is a read-only query. A value of 1 permits separately initialized workers
+  for the current batch.
 
 Package-specific quirks:
 

@@ -8,6 +8,15 @@ categories:
 - [Hashers](/doc/std/hashers.md).
 - [Image Decoders](/doc/std/image-decoders.md).
 
+There are also interfaces, but no packages yet, for:
+
+- [Audio Decoders](/doc/std/audio-decoders.md).
+- [Video Decoders](/doc/std/video-decoders.md).
+
+These two interfaces are experimental. The [grouping video views
+example](/doc/std/spatial-video.md) shows how a player can present several
+decoded views together.
+
 The general pattern is that a package `foo` (e.g. `jpeg`, `png`) contains a
 struct `bar` (e.g. `hasher`, `decoder`, etc) that implements a
 package-independent interface. For example, every compression decoder struct

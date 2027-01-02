@@ -377,6 +377,9 @@ func writeOutParamZeroValue(b *buffer, tm *t.Map, typ *a.TypeExpr) error {
 		}
 	} else if (typ.Decorator() == 0) && (typ.QID()[0] == t.IDBase) {
 		switch typ.QID()[1] {
+		case t.IDAudioFrame:
+			b.writes("wuffs_base__empty_audio_frame()")
+			return nil
 		case t.IDBitvec256:
 			b.writes("wuffs_base__utility__make_bitvec256(0u, 0u, 0u, 0u)")
 			return nil
@@ -400,6 +403,9 @@ func writeOutParamZeroValue(b *buffer, tm *t.Map, typ *a.TypeExpr) error {
 			return nil
 		case t.IDRectIIU32:
 			b.writes("wuffs_base__utility__empty_rect_ii_u32()")
+			return nil
+		case t.IDVideoFrame:
+			b.writes("wuffs_base__empty_video_frame()")
 			return nil
 		}
 	}

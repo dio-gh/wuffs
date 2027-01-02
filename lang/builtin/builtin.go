@@ -117,6 +117,10 @@ var Consts = [...]struct {
 
 	// ----
 
+	{t.IDU32, "0x01", "AUDIO_FRAME_FLAGS__DEGRADED"},
+
+	// ----
+
 	{t.IDU32, "1", "MORE_INFORMATION__FLAVOR__IO_REDIRECT"},
 	{t.IDU32, "2", "MORE_INFORMATION__FLAVOR__IO_SEEK"},
 	{t.IDU32, "3", "MORE_INFORMATION__FLAVOR__METADATA_RAW_PASSTHROUGH"},
@@ -173,11 +177,26 @@ var Consts = [...]struct {
 
 	// ----
 
+	{t.IDU32, "0x000000", "PIXEL_SUBSAMPLING__NONE"},
+
+	{t.IDU32, "0x000000", "PIXEL_SUBSAMPLING__444"},
+	{t.IDU32, "0x010100", "PIXEL_SUBSAMPLING__440"},
+	{t.IDU32, "0x101000", "PIXEL_SUBSAMPLING__422"},
+	{t.IDU32, "0x111100", "PIXEL_SUBSAMPLING__420"},
+	{t.IDU32, "0x303000", "PIXEL_SUBSAMPLING__411"},
+	{t.IDU32, "0x313100", "PIXEL_SUBSAMPLING__410"},
+
+	// ----
+
 	{t.IDU32, "1", "QUIRK_IGNORE_ANIMATION"},
 	{t.IDU32, "2", "QUIRK_IGNORE_CHECKSUM"},
 	{t.IDU32, "3", "QUIRK_PASSWORD"},
 	{t.IDU32, "4", "QUIRK_QUALITY"},
 	{t.IDU32, "5", "QUIRK_SOURCE_LENGTH"},
+	{t.IDU32, "6", "QUIRK_HELD_FRAMES"},
+	{t.IDU32, "7", "QUIRK_SKIP_OUTPUT"},
+	{t.IDU32, "8", "QUIRK_WORKER_COPY_ID"},
+	{t.IDU32, "9", "QUIRK_INDEPENDENT_WORKERS"},
 
 	// ----
 
@@ -261,6 +280,17 @@ var Consts = [...]struct {
 
 	// ----
 
+	{t.IDU32, "0x02020200", "VIDEO_FRAME_CICP__UNSPECIFIED"},
+
+	// ----
+
+	{t.IDU32, "0x01", "VIDEO_FRAME_FLAGS__DEGRADED"},
+	{t.IDU32, "0x02", "VIDEO_FRAME_FLAGS__INTERLACED"},
+	{t.IDU32, "0x04", "VIDEO_FRAME_FLAGS__BOTTOM_FIELD_FIRST"},
+	{t.IDU32, "0x08", "VIDEO_FRAME_FLAGS__RANGE_PRESENT"},
+
+	// ----
+
 	{t.IDU32, "0x00", "YCC_MODEL__BT_601_FULL_RANGE"},
 	{t.IDU32, "0x04", "YCC_MODEL__BT_601_STUDIO_RANGE"},
 	{t.IDU32, "0x06", "YCC_MODEL__BT_601_STUDIO_RANGE__ALPHA__SRC"},
@@ -278,16 +308,21 @@ var Consts = [...]struct {
 var Statuses = [...]string{
 	// Notes.
 	`"@I/O redirect"`,
+	`"@bad data skipped"`,
 	`"@end of data"`,
+	`"@end of packet"`,
 	`"@metadata reported"`,
+	`"@no frame yet"`,
 
 	// Suspensions.
 	`"$even more information"`,
 	`"$mispositioned read"`,
 	`"$mispositioned write"`,
+	`"$pending jobs"`,
 	`"$short read"`,
 	`"$short workbuf"`,
 	`"$short write"`,
+	`"$too many held frames"`,
 
 	// Errors.
 	`"#bad I/O position"`,
@@ -300,6 +335,7 @@ var Statuses = [...]string{
 	`"#bad restart"`,
 	`"#bad sizeof receiver"`,
 	`"#bad vtable"`,
+	`"#bad workbuf contents"`,
 	`"#bad workbuf length"`,
 	`"#bad wuffs version"`,
 	`"#cannot return a suspension"`,
@@ -364,6 +400,9 @@ var Types = []string{
 	"pixel_swizzler",
 
 	"decode_frame_options",
+
+	"audio_frame",
+	"video_frame",
 
 	// ----
 
@@ -779,6 +818,48 @@ var funcsOther = [...]string{
 		"ycc_upsampling: u8," +
 		"scratch_buffer_2k: slice u8) status",
 
+	// ---- audio_frame
+
+	"audio_frame.bits_per_sample() u32[..= 32]",
+	"audio_frame.channel_mask() u64",
+	"audio_frame.flags() u32",
+	"audio_frame.num_channels() u32[..= 255]",
+	"audio_frame.num_priming_samples() u32[..= 0xFF_FFFF]",
+	"audio_frame.num_samples() u32[..= 0xFF_FFFF]",
+	"audio_frame.sample_index() u64",
+	"audio_frame.sample_rate() u32",
+	"audio_frame.samples(workbuf: roslice u8) roslice u8",
+	"audio_frame.tag() u64",
+
+	"audio_frame.set!(tag: u64, sample_index: u64, sample_rate: u32," +
+		"num_channels: u32[..= 255], channel_mask: u64, bits_per_sample: u32[..= 32]," +
+		"num_samples: u32[..= 0xFF_FFFF], offset: u64, flags: u32)",
+	"audio_frame.set_num_priming_samples!(n: u32[..= 0xFF_FFFF])",
+
+	// ---- video_frame
+
+	"video_frame.cell() u32[..= 63]",
+	"video_frame.cicp() u32",
+	"video_frame.flags() u32",
+	"video_frame.frame_index() u32",
+	"video_frame.height() u32[..= 0xFF_FFFF]",
+	"video_frame.layer() u32",
+	"video_frame.pixel_aspect_ratio_denominator() u32",
+	"video_frame.pixel_aspect_ratio_numerator() u32",
+	"video_frame.pixel_format() pixel_format",
+	"video_frame.pixel_subsampling() u32",
+	"video_frame.plane(p: u32[..= 3], workbuf: roslice u8) rotable u8",
+	"video_frame.tag() u64",
+	"video_frame.width() u32[..= 0xFF_FFFF]",
+
+	"video_frame.set!(tag: u64, frame_index: u32, pixfmt: u32, pixsub: u32," +
+		"width: u32[..= 0xFF_FFFF], height: u32[..= 0xFF_FFFF], flags: u32)",
+	"video_frame.set_cell!(cell: u32[..= 63])",
+	"video_frame.set_cicp!(cicp: u32)",
+	"video_frame.set_layer!(layer: u32)",
+	"video_frame.set_pixel_aspect_ratio!(numerator: u32, denominator: u32)",
+	"video_frame.set_plane!(p: u32[..= 3], offset: u64, stride: u32)",
+
 	// ---- arm_crc32_utility
 
 	"arm_crc32_utility.make_u32(a: u32) arm_crc32_u32",
@@ -1040,24 +1121,42 @@ var funcsOther = [...]string{
 }
 
 var Interfaces = []string{
+	"audio_decoder",
 	"hasher_u32",
 	"hasher_u64",
 	"hasher_bitvec256",
 	"image_decoder",
 	"io_transformer",
+	"parallel_worker",
 	"token_decoder",
+	"video_decoder",
 }
 
 var InterfacesMap = map[string]bool{
+	"audio_decoder":    true,
 	"hasher_u32":       true,
 	"hasher_u64":       true,
 	"hasher_bitvec256": true,
 	"image_decoder":    true,
 	"io_transformer":   true,
+	"parallel_worker":  true,
 	"token_decoder":    true,
+	"video_decoder":    true,
 }
 
 var InterfaceFuncs = []string{
+	// ---- audio_decoder
+
+	"audio_decoder.audio_frame() audio_frame",
+	"audio_decoder.configure!(config: roslice u8) status",
+	"audio_decoder.decode_audio_frame?(src: io_reader, tag: u64, workbuf: slice u8)",
+	"audio_decoder.drain!()",
+	"audio_decoder.get_quirk_u64(key: u32) u64",
+	"audio_decoder.restart!()",
+	"audio_decoder.set_quirk_bytes!(key: u32, value: roslice u8) status",
+	"audio_decoder.set_quirk_u64!(key: u32, value: u64) status",
+	"audio_decoder.workbuf_len() range_ii_u64",
+
 	// ---- hasher_u32
 
 	"hasher_u32.checksum_u32() u32",
@@ -1124,6 +1223,12 @@ var InterfaceFuncs = []string{
 	"io_transformer.transform_io?(dst: io_writer, src: io_reader, workbuf: slice u8)",
 	"io_transformer.workbuf_len() range_ii_u64",
 
+	// ---- parallel_worker
+
+	"parallel_worker.num_jobs() u32",
+	"parallel_worker.run_job!(job: u32, workbuf: slice u8) status",
+	"parallel_worker.set_num_workers!(n: u32)",
+
 	// ---- token_decoder
 
 	"token_decoder.decode_tokens?(dst: token_writer, src: io_reader, workbuf: slice u8)",
@@ -1133,6 +1238,18 @@ var InterfaceFuncs = []string{
 	"token_decoder.set_quirk_bytes!(key: u32, value: roslice u8) status",
 	"token_decoder.set_quirk_u64!(key: u32, value: u64) status",
 	"token_decoder.workbuf_len() range_ii_u64",
+
+	// ---- video_decoder
+
+	"video_decoder.configure!(config: roslice u8) status",
+	"video_decoder.decode_video_frame?(src: io_reader, tag: u64, workbuf: slice u8)",
+	"video_decoder.drain!()",
+	"video_decoder.get_quirk_u64(key: u32) u64",
+	"video_decoder.restart!()",
+	"video_decoder.set_quirk_bytes!(key: u32, value: roslice u8) status",
+	"video_decoder.set_quirk_u64!(key: u32, value: u64) status",
+	"video_decoder.video_frame() video_frame",
+	"video_decoder.workbuf_len() range_ii_u64",
 }
 
 // The "T1" and "T2" types here are placeholders for generic "slice T" or

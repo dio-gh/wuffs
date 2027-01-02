@@ -390,6 +390,8 @@ func insertBaseAllPublicH(buf *buffer) error {
 	buf.writeb('\n')
 	buf.writes(embedBaseImagePublicH.Trim())
 	buf.writeb('\n')
+	buf.writes(embedBaseMediaPublicH.Trim())
+	buf.writeb('\n')
 	buf.writes(embedBaseStrConvPublicH.Trim())
 	return nil
 }

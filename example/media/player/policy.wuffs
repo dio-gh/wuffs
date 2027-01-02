@@ -1,0 +1,632 @@
+// Copyright 2026 The Wuffs Authors.
+//
+// Licensed under the Apache License, Version 2.0 <LICENSE-APACHE or
+// https://www.apache.org/licenses/LICENSE-2.0> or the MIT license
+// <LICENSE-MIT or https://opensource.org/licenses/MIT>, at your
+// option. This file may not be copied, modified, or distributed
+// except according to those terms.
+//
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+
+// This package decides what a small video player does next. It knows no codec,
+// has no clock, no memory and no threads. It exchanges numbers with its caller,
+// which is called the shell here. It is an example. It is not meant for real use.
+//
+// The shell calls next, performs the command that it returns and calls next
+// again, until the command is COMMAND_WAIT or COMMAND_END. Commands take effect in
+// this order. Some of them are requests. A request has a number, which the shell
+// passes to one of the on_etc methods when the request is finished. That can be
+// much later. The shell can go on calling next in the meantime.
+//
+// At most one request is unfinished at any time, not counting the surfaces on the
+// screen. This includes requests from before a seek. The bytes of a packet must
+// therefore stay as they are until the next COMMAND_SEEK_INPUT or
+// COMMAND_READ_PACKET, but no longer.
+//
+// Only numbers go in and out, with the exception of result_from_status. The shell,
+// the policy and the decoder do not have to be in the same thread or process.
+//
+// All times are in flicks. One flick (frame-tick) is 1 / 705_600000 of a second.
+
+// ---------------- Commands
+
+// Nothing is left to do, or something failed. See failure. Calling seek or
+// thumbnail starts the player again. After a decoder error, the decoder has to be
+// initialized and configured before that.
+pub const COMMAND_END : base.u32 = 0
+
+// Move the input to a packet where decoding can start, at command_time or
+// earlier.
+pub const COMMAND_SEEK_INPUT : base.u32 = 1
+
+// Load the next non-empty packet. This is a request, finished by on_packet
+// or on_end_of_input.
+pub const COMMAND_READ_PACKET : base.u32 = 2
+
+// Call the decoder's restart method.
+pub const COMMAND_RESTART : base.u32 = 3
+
+// Call the decoder's drain method.
+pub const COMMAND_DRAIN : base.u32 = 4
+
+// Make one decode call with what is left of the packet (possibly nothing), with
+// packet_tag and with skip_output as the value of base.QUIRK_SKIP_OUTPUT. This is
+// a request, finished by on_decoded.
+pub const COMMAND_DECODE : base.u32 = 5
+
+// Run the decoder's pending jobs on up to num_workers threads. This is a request,
+// finished by on_jobs_done when none of them is running any more. Leaving jobs out
+// is allowed. The decoder does them itself.
+pub const COMMAND_RUN_JOBS : base.u32 = 6
+
+// Make the work buffer as long as the decoder's workbuf_len says and keep its
+// contents. Finish with on_workbuf_grown, passing false if the allocation was
+// refused. The decoder then stays suspended until a restart.
+pub const COMMAND_GROW_WORKBUF : base.u32 = 7
+
+// Copy the decoder's frame to the surface with the number command_surface. That
+// surface is not in use, so it can take on another format. This is a request,
+// finished by on_copied.
+pub const COMMAND_COPY_FRAME : base.u32 = 8
+
+// Show the surface with the number command_surface. This is a request, finished by
+// on_released when the display does not need the surface any more.
+pub const COMMAND_PRESENT : base.u32 = 9
+
+// Call next again when the clock says command_time or after calling any other
+// method, whichever is earlier.
+pub const COMMAND_WAIT : base.u32 = 10
+
+// ---------------- Results of a decode call. See result_from_status.
+
+pub const RESULT_FRAME            : base.u32 = 0
+pub const RESULT_NO_FRAME_YET     : base.u32 = 1
+pub const RESULT_BAD_DATA_SKIPPED : base.u32 = 2
+pub const RESULT_END_OF_PACKET    : base.u32 = 3
+pub const RESULT_END_OF_DATA      : base.u32 = 4
+pub const RESULT_SHORT_WORKBUF    : base.u32 = 5
+pub const RESULT_PENDING_JOBS     : base.u32 = 6
+pub const RESULT_ERROR            : base.u32 = 7
+
+// ---------------- Failures
+
+pub const FAILURE_NONE : base.u32 = 0
+
+// The decode call returned an error, or something that this policy does not know.
+// Trying again could go on forever.
+pub const FAILURE_DECODER_ERROR : base.u32 = 1
+
+// The decoder returned a frame that belongs to none of the last 256 packets
+// since the latest seek. The interface allows a delay of 128 packets.
+pub const FAILURE_UNKNOWN_PACKET_TAG : base.u32 = 2
+
+// The shell refused a work buffer. Seeking can still restart the decoder.
+pub const FAILURE_BUFFER_LIMIT : base.u32 = 3
+
+// ----------------
+
+pub const NUM_SURFACES : base.u32 = 4
+
+pri const NO_COMMAND : base.u32 = 0
+
+pri const SURFACE_IS_FREE      : base.u32 = 0
+pri const SURFACE_IS_COPYING   : base.u32 = 1
+pri const SURFACE_IS_READY     : base.u32 = 2
+pri const SURFACE_IS_ON_SCREEN : base.u32 = 3
+
+pri const OUTCOME_IS_UNKNOWN  : base.u32 = 0
+pri const OUTCOME_IS_OBSOLETE : base.u32 = 1
+pri const OUTCOME_IS_WANTED   : base.u32 = 2
+
+pub struct policy?(
+        is_active      : base.bool,
+        is_thumbnail   : base.bool,
+        failure_code   : base.u32,
+        current_epoch  : base.u64,
+        seek_time      : base.u64,
+        frame_duration : base.u64,
+        max_workers    : base.u32,
+
+        // Frames before this time are decoded but not shown.
+        min_incl_time : base.u64,
+
+        // Requests have numbers, which are never used again. A completion that
+        // comes twice changes nothing. An obsolete one, from before a seek, only
+        // gives back what the request has occupied.
+        last_request        : base.u64,
+        pending_request     : base.u64,
+        pending_command     : base.u32,
+        pending_is_obsolete : base.bool,
+
+        // Keep numbering across seeks but look up only packets from this epoch.
+        // The times are indexed by the low 8 bits of their tags.
+        serial    : base.u64,
+        num_times : base.u64[..= 256],
+        times     : array[256] base.u64,
+
+        // The input.
+        must_seek_input : base.bool,
+        has_packet      : base.bool,
+        had_packet      : base.bool,
+        is_at_end       : base.bool,
+
+        // The decoder.
+        must_restart      : base.bool,
+        must_run_jobs     : base.bool,
+        must_grow_workbuf : base.bool,
+        must_copy_frame   : base.bool,
+        frame_time        : base.u64,
+        is_draining       : base.bool,
+        is_drained        : base.bool,
+
+        // The first frame after a seek is shown at once. It connects the time of
+        // the shell's clock with the time of the frames.
+        clock_is_running : base.bool,
+        anchor_now       : base.u64,
+        anchor_time      : base.u64,
+
+        // If a surface is on the screen, surface_requests has the number of the
+        // request that put it there.
+        surface_states   : array[4] base.u32,
+        surface_times    : array[4] base.u64,
+        surface_requests : array[4] base.u64,
+        copy_surface     : base.u32[..= 3],
+
+        last_command_time    : base.u64,
+        last_command_surface : base.u32,
+)
+
+// ---------------- What the shell asks.
+
+// next returns one of the COMMAND_ETC values. now is the time of a clock that
+// never goes back. It does not matter when that clock was zero.
+pub func policy.next!(now: base.u64) base.u32 {
+    var command : base.u32
+    var surface : base.u32[..= 4]
+
+    if not this.is_active {
+        return COMMAND_END
+    }
+
+    // Showing a frame does not have to wait for anything.
+    surface = this.choose_due_surface!(now: args.now)
+    if surface < 4 {
+        if not this.clock_is_running {
+            this.clock_is_running = true
+            this.anchor_now = args.now
+            this.anchor_time = this.surface_times[surface]
+        }
+        this.last_request ~mod+= 1
+        this.surface_requests[surface] = this.last_request
+        this.surface_states[surface] = SURFACE_IS_ON_SCREEN
+        this.last_command_surface = surface
+        if this.is_thumbnail {
+            this.is_active = false
+        }
+        return COMMAND_PRESENT
+    }
+
+    if this.pending_command == NO_COMMAND {
+        // A later failure does not invalidate already copied pictures.
+        if this.failure_code <> FAILURE_NONE {
+            if this.has_ready_surface() {
+                this.last_command_time = this.next_due_time()
+                return COMMAND_WAIT
+            }
+            this.is_active = false
+            return COMMAND_END
+        }
+        command = this.choose_command!()
+        if command <> NO_COMMAND {
+            return command
+        }
+        if this.is_at_end and this.is_drained and not this.has_ready_surface() {
+            this.is_active = false
+            return COMMAND_END
+        }
+    }
+
+    this.last_command_time = this.next_due_time()
+    return COMMAND_WAIT
+}
+
+// request returns the number of the newest request.
+pub func policy.request() base.u64 {
+    return this.last_request
+}
+
+pub func policy.command_time() base.u64 {
+    return this.last_command_time
+}
+
+pub func policy.command_surface() base.u32 {
+    return this.last_command_surface
+}
+
+pub func policy.packet_tag() base.u64 {
+    return this.serial
+}
+
+// skip_output returns 1 if none of the packet's frames will be shown. This follows
+// from the packet's own time. The number of packets since the seek says nothing,
+// because frames can come out in another order than the packets went in.
+pub func policy.skip_output() base.u64 {
+    var end : base.u64
+
+    if this.has_packet and (this.frame_duration == 0) {
+        end = this.times[this.serial & 0xFF]
+        if end < this.min_incl_time {
+            return 1
+        }
+    }
+    return 0
+}
+
+// num_workers returns how many threads the decoder's jobs should use. A thumbnail
+// does not compete with a player that might be running next to it.
+pub func policy.num_workers() base.u32 {
+    if this.is_thumbnail {
+        return 1
+    }
+    return this.max_workers
+}
+
+// epoch changes with every seek. An unfinished request from before is obsolete. It
+// still has to be finished, but the shell can cut it short. For example, it can
+// leave out all jobs that have not started yet.
+pub func policy.epoch() base.u64 {
+    return this.current_epoch
+}
+
+// failure returns one of the FAILURE_ETC values.
+pub func policy.failure() base.u32 {
+    return this.failure_code
+}
+
+// result_from_status returns one of the RESULT_ETC values. It is for whoever calls
+// the decoder. A base.status is a pointer. It means nothing in another process.
+pub func policy.result_from_status(status: base.status) base.u32 {
+    if args.status.is_ok() {
+        return RESULT_FRAME
+    } else if args.status == base."@no frame yet" {
+        return RESULT_NO_FRAME_YET
+    } else if args.status == base."@bad data skipped" {
+        return RESULT_BAD_DATA_SKIPPED
+    } else if args.status == base."@end of packet" {
+        return RESULT_END_OF_PACKET
+    } else if args.status == base."@end of data" {
+        return RESULT_END_OF_DATA
+    } else if args.status == base."$short workbuf" {
+        return RESULT_SHORT_WORKBUF
+    } else if args.status == base."$pending jobs" {
+        return RESULT_PENDING_JOBS
+    }
+    return RESULT_ERROR
+}
+
+// ---------------- What the user wants.
+
+// seek plays from the given time on. It is also how a player starts.
+pub func policy.seek!(time: base.u64) {
+    this.start!(seek_time: args.time, min_incl_time: args.time)
+    this.is_thumbnail = false
+}
+
+// thumbnail shows the first frame that can be decoded at or before the given
+// time, and ends.
+pub func policy.thumbnail!(time: base.u64) {
+    this.start!(seek_time: args.time, min_incl_time: 0)
+    this.is_thumbnail = true
+}
+
+pub func policy.stop!() {
+    this.is_active = false
+}
+
+// set_frame_duration says how far apart successive presentations in one
+// packet are. This example assumes a single view per presentation.
+pub func policy.set_frame_duration!(duration: base.u64) {
+    this.frame_duration = args.duration
+}
+
+pub func policy.set_num_workers!(n: base.u32) {
+    this.max_workers = args.n
+}
+
+// ---------------- What happened.
+
+pub func policy.on_packet!(request: base.u64, time: base.u64) {
+    var outcome : base.u32
+
+    outcome = this.finish_request!(request: args.request, command: COMMAND_READ_PACKET)
+    if outcome <> OUTCOME_IS_WANTED {
+        return nothing
+    }
+    this.serial ~mod+= 1
+    if this.num_times < 256 {
+        this.num_times += 1
+    }
+    this.times[this.serial & 0xFF] = args.time
+    this.has_packet = true
+    this.had_packet = true
+    this.is_draining = false
+    this.is_drained = false
+}
+
+pub func policy.on_end_of_input!(request: base.u64) {
+    var outcome : base.u32
+
+    outcome = this.finish_request!(request: args.request, command: COMMAND_READ_PACKET)
+    if outcome == OUTCOME_IS_WANTED {
+        this.is_at_end = true
+    }
+}
+
+// on_decoded takes one of the RESULT_ETC values. If it is RESULT_FRAME then
+// frame_tag and frame_index are the frame's.
+pub func policy.on_decoded!(request: base.u64, result: base.u32, frame_tag: base.u64, frame_index: base.u32) {
+    var index   : base.u64
+    var outcome : base.u32
+    var time    : base.u64
+
+    outcome = this.finish_request!(request: args.request, command: COMMAND_DECODE)
+    if outcome <> OUTCOME_IS_WANTED {
+        return nothing
+    }
+
+    if args.result == RESULT_FRAME {
+        if (this.serial ~mod- args.frame_tag) >= this.num_times {
+            this.failure_code = FAILURE_UNKNOWN_PACKET_TAG
+            return nothing
+        }
+        time = this.times[args.frame_tag & 0xFF]
+        index = args.frame_index as base.u64
+        if index > 0 {
+            if this.frame_duration > (0xFFFF_FFFF_FFFF_FFFF / index) {
+                time = 0xFFFF_FFFF_FFFF_FFFF
+            } else {
+                time ~sat+= index ~mod* this.frame_duration
+            }
+        }
+        if time >= this.min_incl_time {
+            this.frame_time = time
+            this.must_copy_frame = true
+        }
+    } else if (args.result == RESULT_NO_FRAME_YET) or (args.result == RESULT_BAD_DATA_SKIPPED) {
+        // Decode again.
+    } else if args.result == RESULT_END_OF_PACKET {
+        this.has_packet = false
+    } else if args.result == RESULT_END_OF_DATA {
+        this.has_packet = false
+        this.is_drained = true
+    } else if args.result == RESULT_SHORT_WORKBUF {
+        this.must_grow_workbuf = true
+    } else if args.result == RESULT_PENDING_JOBS {
+        this.must_run_jobs = true
+    } else {
+        this.failure_code = FAILURE_DECODER_ERROR
+    }
+}
+
+pub func policy.on_jobs_done!(request: base.u64) {
+    // The next decode call does what is missing. After a seek, there is a restart
+    // instead. Either way, there is nothing to remember.
+    this.finish_request!(request: args.request, command: COMMAND_RUN_JOBS)
+}
+
+pub func policy.on_workbuf_grown!(request: base.u64, success: base.bool) {
+    var outcome : base.u32
+
+    outcome = this.finish_request!(request: args.request, command: COMMAND_GROW_WORKBUF)
+    if (outcome == OUTCOME_IS_WANTED) and not args.success {
+        this.failure_code = FAILURE_BUFFER_LIMIT
+    }
+}
+
+pub func policy.on_copied!(request: base.u64) {
+    var outcome : base.u32
+
+    outcome = this.finish_request!(request: args.request, command: COMMAND_COPY_FRAME)
+    if outcome == OUTCOME_IS_WANTED {
+        this.surface_states[this.copy_surface] = SURFACE_IS_READY
+    } else if outcome == OUTCOME_IS_OBSOLETE {
+        this.surface_states[this.copy_surface] = SURFACE_IS_FREE
+    }
+}
+
+// on_released takes the number of a COMMAND_PRESENT. If that surface is already
+// free, or on the screen again because of another request, nothing changes.
+pub func policy.on_released!(request: base.u64) {
+    var i : base.u32
+
+    while i < 4 {
+        if (this.surface_states[i] == SURFACE_IS_ON_SCREEN) and
+                (this.surface_requests[i] == args.request) {
+            this.surface_states[i] = SURFACE_IS_FREE
+        }
+        i += 1
+    }
+}
+
+// ----------------
+
+pri func policy.start!(seek_time: base.u64, min_incl_time: base.u64) {
+    var i : base.u32
+
+    this.is_active = true
+    this.failure_code = FAILURE_NONE
+    this.current_epoch ~mod+= 1
+    this.num_times = 0
+    this.seek_time = args.seek_time
+    this.min_incl_time = args.min_incl_time
+    this.pending_is_obsolete = true
+
+    this.must_seek_input = true
+    this.has_packet = false
+    this.had_packet = false
+    this.is_at_end = false
+
+    this.must_restart = true
+    this.must_run_jobs = false
+    this.must_grow_workbuf = false
+    this.must_copy_frame = false
+    this.is_draining = false
+    this.is_drained = false
+
+    // What is on the screen stays there until a new frame replaces it.
+    this.clock_is_running = false
+    while i < 4 {
+        if this.surface_states[i] == SURFACE_IS_READY {
+            this.surface_states[i] = SURFACE_IS_FREE
+        }
+        i += 1
+    }
+}
+
+pri func policy.begin_request!(command: base.u32) {
+    this.last_request ~mod+= 1
+    this.pending_request = this.last_request
+    this.pending_command = args.command
+    this.pending_is_obsolete = false
+}
+
+// finish_request returns one of the OUTCOME_ETC values. It is unknown if there is
+// no such request, for example because it is already finished.
+pri func policy.finish_request!(request: base.u64, command: base.u32) base.u32 {
+    if (this.pending_command <> args.command) or (this.pending_request <> args.request) {
+        return OUTCOME_IS_UNKNOWN
+    }
+    this.pending_command = NO_COMMAND
+    if this.pending_is_obsolete {
+        return OUTCOME_IS_OBSOLETE
+    }
+    return OUTCOME_IS_WANTED
+}
+
+// choose_command returns NO_COMMAND if there is nothing to do right now.
+pri func policy.choose_command!() base.u32 {
+    var surface : base.u32[..= 4]
+
+    if this.must_restart {
+        this.must_restart = false
+        return COMMAND_RESTART
+
+    } else if this.must_run_jobs {
+        this.must_run_jobs = false
+        this.begin_request!(command: COMMAND_RUN_JOBS)
+        return COMMAND_RUN_JOBS
+
+    } else if this.must_grow_workbuf {
+        this.must_grow_workbuf = false
+        this.begin_request!(command: COMMAND_GROW_WORKBUF)
+        return COMMAND_GROW_WORKBUF
+
+    } else if this.must_copy_frame {
+        surface = this.free_surface()
+        if surface >= 4 {
+            // The next decode call would overwrite the frame, so the decoder has
+            // to wait too.
+            return NO_COMMAND
+        }
+        this.must_copy_frame = false
+        this.copy_surface = surface
+        this.surface_states[surface] = SURFACE_IS_COPYING
+        this.surface_times[surface] = this.frame_time
+        this.last_command_surface = surface
+        this.begin_request!(command: COMMAND_COPY_FRAME)
+        return COMMAND_COPY_FRAME
+
+    } else if this.has_packet or (this.is_draining and not this.is_drained) {
+        this.begin_request!(command: COMMAND_DECODE)
+        return COMMAND_DECODE
+
+    } else if (not this.is_draining) and
+            (this.is_at_end or (this.is_thumbnail and this.had_packet)) {
+        // For a thumbnail, there is no point in waiting for later packets.
+        this.is_draining = true
+        return COMMAND_DRAIN
+
+    } else if this.is_at_end {
+        return NO_COMMAND
+
+    } else if this.must_seek_input {
+        this.must_seek_input = false
+        this.last_command_time = this.seek_time
+        return COMMAND_SEEK_INPUT
+    }
+
+    this.begin_request!(command: COMMAND_READ_PACKET)
+    return COMMAND_READ_PACKET
+}
+
+// due_time converts a frame's time to a time of the shell's clock.
+pri func policy.due_time(time: base.u64) base.u64 {
+    return this.anchor_now ~sat+ (args.time ~sat- this.anchor_time)
+}
+
+// next_due_time returns the largest possible number if no frame is waiting.
+pri func policy.next_due_time() base.u64 {
+    var i    : base.u32
+    var t    : base.u64
+    var best : base.u64
+
+    best = 0xFFFF_FFFF_FFFF_FFFF
+    while i < 4 {
+        if this.surface_states[i] == SURFACE_IS_READY {
+            t = this.due_time(time: this.surface_times[i])
+            best = best.min(no_more_than: t)
+        }
+        i += 1
+    }
+    return best
+}
+
+// choose_due_surface returns 4 if no frame is due. If several are, only the last
+// one is shown. The others are too late, and their surfaces become free.
+pri func policy.choose_due_surface!(now: base.u64) base.u32[..= 4] {
+    var i    : base.u32
+    var best : base.u32[..= 4]
+    var t    : base.u64
+
+    best = 4
+    while i < 4 {
+        t = this.due_time(time: this.surface_times[i])
+        if (this.surface_states[i] == SURFACE_IS_READY) and
+                ((t <= args.now) or not this.clock_is_running) {
+            if best >= 4 {
+                best = i
+            } else if this.surface_times[best] <= this.surface_times[i] {
+                this.surface_states[best] = SURFACE_IS_FREE
+                best = i
+            } else {
+                this.surface_states[i] = SURFACE_IS_FREE
+            }
+        }
+        i += 1
+    }
+    return best
+}
+
+pri func policy.free_surface() base.u32[..= 4] {
+    var i : base.u32[..= 4]
+
+    while i < 4 {
+        if this.surface_states[i] == SURFACE_IS_FREE {
+            return i
+        }
+        i += 1
+    }
+    return 4
+}
+
+pri func policy.has_ready_surface() base.bool {
+    var i : base.u32
+
+    while i < 4 {
+        if this.surface_states[i] == SURFACE_IS_READY {
+            return true
+        }
+        i += 1
+    }
+    return false
+}

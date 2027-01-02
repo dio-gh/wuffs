@@ -1,0 +1,187 @@
+// Copyright 2026 The Wuffs Authors.
+//
+// Licensed under the Apache License, Version 2.0 <LICENSE-APACHE or
+// https://www.apache.org/licenses/LICENSE-2.0> or the MIT license
+// <LICENSE-MIT or https://opensource.org/licenses/MIT>, at your
+// option. This file may not be copied, modified, or distributed
+// except according to those terms.
+//
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+
+// This package combines the player policy with one codec, like deltasession does.
+// This codec can also divide its work into jobs. It is an example. It is not meant
+// for real use.
+
+use "example/media/paintvideo"
+use "example/media/player"
+
+pub struct session?(
+        policy : player.policy,
+        codec  : paintvideo.decoder,
+
+        // The newest frame.
+        frame : base.video_frame,
+
+        last_command : base.u32,
+)
+
+// step works until there is something that the caller has to do, and returns ok.
+// The caller then calls command.
+//
+// packet is what is left of the current packet. It is only read if there is one.
+pub func session.step?(now: base.u64, packet: base.io_reader, workbuf: slice base.u8) {
+    var status : base.status
+
+    while true {
+        this.last_command = this.policy.next!(now: args.now)
+
+        if this.last_command == player.COMMAND_RESTART {
+            this.codec.restart!()
+
+        } else if this.last_command == player.COMMAND_DRAIN {
+            this.codec.drain!()
+
+        } else if this.last_command == player.COMMAND_DECODE {
+            // This is only a hint. It does not matter if the codec ignores it.
+            this.codec.set_quirk_u64!(key: base.QUIRK_SKIP_OUTPUT, value: this.policy.skip_output())
+            this.codec.set_num_workers!(n: this.policy.num_workers())
+
+            status =? this.codec.decode_video_frame?(
+                    src: args.packet,
+                    tag: this.policy.packet_tag(),
+                    workbuf: args.workbuf)
+            if status.is_ok() {
+                this.frame = this.codec.video_frame()
+            }
+            this.policy.on_decoded!(
+                    request: this.policy.request(),
+                    result: this.policy.result_from_status(status: status),
+                    frame_tag: this.frame.tag(),
+                    frame_index: this.frame.frame_index())
+
+        } else {
+            return ok
+        }
+    }
+}
+
+// num_jobs says how many jobs belong to a player.COMMAND_RUN_JOBS.
+pub func session.num_jobs() base.u32 {
+    return this.codec.num_jobs()
+}
+
+// run_job is the only method that may run on several threads at once. Each of them
+// has its own copy of the session, made after the command and before the first job.
+pub func session.run_job!(job: base.u32, workbuf: slice base.u8) base.status {
+    var status : base.status
+
+    status = this.codec.run_job!(job: args.job, workbuf: args.workbuf)
+    return status
+}
+
+// command returns one of the player.COMMAND_ETC values.
+pub func session.command() base.u32 {
+    return this.last_command
+}
+
+pub func session.command_time() base.u64 {
+    return this.policy.command_time()
+}
+
+pub func session.command_surface() base.u32 {
+    return this.policy.command_surface()
+}
+
+pub func session.request() base.u64 {
+    return this.policy.request()
+}
+
+pub func session.failure() base.u32 {
+    return this.policy.failure()
+}
+
+pub func session.video_frame() base.video_frame {
+    return this.frame
+}
+
+pub func session.workbuf_len() base.range_ii_u64 {
+    return this.codec.workbuf_len()
+}
+
+// copy_plane copies the visible part of one of the newest frame's planes and
+// returns the number of rows. It reads the decoder's memory. This is the place
+// where a player would convert, scale or compose.
+pub func session.copy_plane!(p: base.u32, dst: slice base.u8, dst_stride: base.u32, workbuf: roslice base.u8) base.u32 {
+    var tab : rotable base.u8
+    var src : roslice base.u8
+    var y   : base.u32
+    var i   : base.u64
+
+    if args.p > 3 {
+        return 0
+    }
+    tab = this.frame.plane(p: args.p, workbuf: args.workbuf)
+    while (y as base.u64) < tab.height() {
+        i = (y as base.u64) * (args.dst_stride as base.u64)
+        if i > args.dst.length() {
+            break
+        }
+        src = tab.row_u32(y: y)
+        args.dst[i ..].copy_from_slice!(s: src)
+        y ~mod+= 1
+    }
+    return y
+}
+
+// ---------------- What the caller passes on.
+
+pub func session.configure!(config: roslice base.u8) base.status {
+    var status : base.status
+
+    status = this.codec.configure!(config: args.config)
+    return status
+}
+
+pub func session.seek!(time: base.u64) {
+    this.policy.seek!(time: args.time)
+}
+
+pub func session.thumbnail!(time: base.u64) {
+    this.policy.thumbnail!(time: args.time)
+}
+
+pub func session.stop!() {
+    this.policy.stop!()
+}
+
+pub func session.set_frame_duration!(duration: base.u64) {
+    this.policy.set_frame_duration!(duration: args.duration)
+}
+
+pub func session.set_num_workers!(n: base.u32) {
+    this.policy.set_num_workers!(n: args.n)
+}
+
+pub func session.on_packet!(request: base.u64, time: base.u64) {
+    this.policy.on_packet!(request: args.request, time: args.time)
+}
+
+pub func session.on_end_of_input!(request: base.u64) {
+    this.policy.on_end_of_input!(request: args.request)
+}
+
+pub func session.on_jobs_done!(request: base.u64) {
+    this.policy.on_jobs_done!(request: args.request)
+}
+
+pub func session.on_workbuf_grown!(request: base.u64, success: base.bool) {
+    this.policy.on_workbuf_grown!(request: args.request, success: args.success)
+}
+
+pub func session.on_copied!(request: base.u64) {
+    this.policy.on_copied!(request: args.request)
+}
+
+pub func session.on_released!(request: base.u64) {
+    this.policy.on_released!(request: args.request)
+}
